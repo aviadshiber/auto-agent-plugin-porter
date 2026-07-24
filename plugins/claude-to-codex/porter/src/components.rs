@@ -9,7 +9,7 @@
 use crate::agent::Agent;
 use crate::hashing::hash_tree;
 use crate::sync::SyncOptions;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -79,28 +79,17 @@ pub struct ComponentReport {
     pub errors: Vec<String>,
 }
 
-#[derive(Debug, Deserialize)]
-struct Installed {
-    #[serde(default)]
-    plugins: Vec<InstalledPlugin>,
-}
-#[derive(Debug, Deserialize)]
-struct InstalledPlugin {
-    #[serde(default)]
-    id: String,
-    #[serde(default)]
-    path: String,
-    #[serde(default)]
-    enabled: Option<bool>,
-}
-
 pub fn sync_non_skills(opts: &SyncOptions) -> crate::Result<ComponentReport> {
     let mut report = ComponentReport::default();
     if opts.components.plugins {
-        sync_plugins(opts, &mut report)?;
+        if let Err(e) = sync_plugins(opts, &mut report) {
+            report.errors.push(format!("plugins: {e}"));
+        }
     }
     if opts.components.user_hooks || opts.components.user_mcp {
-        sync_user_config(opts, &mut report)?;
+        if let Err(e) = sync_user_config(opts, &mut report) {
+            report.errors.push(format!("user-config: {e}"));
+        }
     }
     Ok(report)
 }
@@ -137,22 +126,32 @@ fn installed_plugins(source: Agent, source_dir: &Path) -> Vec<(String, PathBuf)>
     let Ok(text) = fs::read_to_string(path) else {
         return Vec::new();
     };
-    let Ok(state) = serde_json::from_str::<Installed>(&text) else {
+    let Ok(state) = serde_json::from_str::<Value>(&text) else {
         return Vec::new();
     };
-    state
-        .plugins
-        .into_iter()
-        .filter(|p| p.enabled != Some(false) && !p.path.is_empty())
-        .map(|p| {
-            (
-                if p.id.is_empty() {
-                    "local".into()
-                } else {
-                    p.id
-                },
-                PathBuf::from(p.path),
-            )
+    let enabled = fs::read_to_string(source_dir.join("settings.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|s| s.get("enabledPlugins").and_then(Value::as_object).cloned())
+        .unwrap_or_default();
+    let Some(plugins) = state.get("plugins").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    plugins
+        .iter()
+        .flat_map(|(id, installs)| {
+            installs
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|install| {
+                    let path = install
+                        .get("installPath")
+                        .or_else(|| install.get("path"))
+                        .and_then(Value::as_str)?;
+                    let is_enabled = enabled.get(id).and_then(Value::as_bool).unwrap_or(false);
+                    is_enabled.then(|| (id.clone(), PathBuf::from(path)))
+                })
         })
         .collect()
 }
@@ -223,6 +222,12 @@ fn sync_plugins(opts: &SyncOptions, report: &mut ComponentReport) -> crate::Resu
     let mut entries = Vec::new();
     let mut desired = HashSet::new();
     for (id, path) in installed_plugins(opts.source, &opts.source_dir) {
+        if is_porter_bundle(&path) {
+            report
+                .skipped
+                .push(format!("plugin {id}: porter-generated source"));
+            continue;
+        }
         if !path.is_dir() || !has_manifest(&path, opts.source) {
             report
                 .skipped
@@ -248,7 +253,10 @@ fn sync_plugins(opts: &SyncOptions, report: &mut ComponentReport) -> crate::Resu
             continue;
         }
         if !opts.dry_run {
-            stage_plugin(&path, &out, opts, &name, &id, &hash, report)?;
+            if let Err(e) = stage_plugin(&path, &out, opts, &name, &id, &hash, report) {
+                report.failed.push(format!("{name}: {e}"));
+                continue;
+            }
         }
         report.generated.push(name.clone());
         if old.is_some() && opts.plugin_refresh {
@@ -261,12 +269,27 @@ fn sync_plugins(opts: &SyncOptions, report: &mut ComponentReport) -> crate::Resu
         entries.push(catalog_entry(opts.target, &name, &hash));
     }
     if opts.prune && !opts.dry_run {
-        prune_plugin_bundles(&bundles, opts.source, &desired, report)?;
+        if let Err(e) = prune_plugin_bundles(&bundles, opts.source, &desired, report) {
+            report.errors.push(format!("plugin prune: {e}"));
+        }
     }
     if !opts.dry_run {
         publish_catalog(opts.target, &root, entries)?;
     }
     Ok(())
+}
+
+fn is_porter_bundle(path: &Path) -> bool {
+    fs::read_to_string(path.join(".agent-porter.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| {
+            v.get("ported_by")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .as_deref()
+        == Some(crate::PORTER_ID)
 }
 
 fn prune_plugin_bundles(
@@ -425,10 +448,21 @@ fn publish_catalog(target: Agent, root: &Path, plugins: Vec<Value>) -> crate::Re
     } else {
         ".claude-plugin/marketplace.json"
     });
-    write_json(
-        &file,
-        &json!({"name": root.file_name().and_then(|x|x.to_str()).unwrap_or("agent-porter"), "plugins":plugins}),
-    )
+    let mut catalog = load_catalog(&file, root)?;
+    let list = catalog
+        .get_mut("plugins")
+        .and_then(Value::as_array_mut)
+        .ok_or("generated marketplace plugins is not an array")?;
+    // Retain the synthetic configuration bundle; plugin reconciliation owns
+    // only ordinary plugin entries.
+    list.retain(|entry| {
+        entry
+            .get("name")
+            .and_then(Value::as_str)
+            .is_some_and(|name| name.ends_with("-user-config"))
+    });
+    list.extend(plugins);
+    write_json(&file, &catalog)
 }
 fn native_install(target: Agent, root: &Path, name: &str) -> String {
     format!(
@@ -486,16 +520,28 @@ fn sync_user_config(opts: &SyncOptions, report: &mut ComponentReport) -> crate::
             }
         }
     }
-    if source.is_empty() {
-        return Ok(());
-    }
     let root = opts
         .target_dir
         .join("porter-marketplaces")
         .join(marketplace_name(opts.source));
     let name = format!("{}-user-config", opts.source.as_str());
     let out = root.join("plugins").join(&name);
+    if source.is_empty() {
+        if opts.prune && out.is_dir() && is_porter_bundle(&out) && !opts.dry_run {
+            fs::remove_dir_all(&out)?;
+            remove_catalog_entry(opts.target, &root, &name)?;
+            report
+                .skipped
+                .push(format!("pruned stale user config {name}"));
+        }
+        return Ok(());
+    }
     report.discovered.push(name.clone());
+    let hash = hash_config(&source)?;
+    if read_sidecar_hash(&out).as_deref() == Some(&hash) {
+        report.unchanged.push(name);
+        return Ok(());
+    }
     if !opts.dry_run {
         let stage = out
             .parent()
@@ -505,14 +551,13 @@ fn sync_user_config(opts: &SyncOptions, report: &mut ComponentReport) -> crate::
         fs::create_dir_all(&stage)?;
         write_json(
             &stage.join(".agent-porter.json"),
-            &json!({"ported_by":crate::PORTER_ID,"porter_version":crate::PORTER_VERSION,"source_agent":opts.source.as_str(),"kind":"user-config","render_hash":hash_config(&source)?}),
+            &json!({"ported_by":crate::PORTER_ID,"porter_version":crate::PORTER_VERSION,"source_agent":opts.source.as_str(),"kind":"user-config","render_hash":hash}),
         )?;
         let manifest_dir = stage.join(if opts.target == Agent::Codex {
             ".codex-plugin"
         } else {
             ".claude-plugin"
         });
-        let hash = hash_config(&source)?;
         let manifest = if opts.target == Agent::Codex {
             json!({"name":name,"version":format!("0.3.0+porter.{}", &hash[..12]),"skills":"./skills/","interface":{"displayName":name,"category":"Developer Tools"}})
         } else {
@@ -553,7 +598,7 @@ fn sync_user_config(opts: &SyncOptions, report: &mut ComponentReport) -> crate::
         .pending_install
         .push(native_install(opts.target, &root, &name));
     if !opts.dry_run {
-        publish_user_config_entry(opts.target, &root, &name, &hash_config(&source)?)?;
+        publish_user_config_entry(opts.target, &root, &name, &hash)?;
     }
     Ok(())
 }
@@ -582,7 +627,7 @@ fn publish_user_config_entry(
     } else {
         ".claude-plugin/marketplace.json"
     });
-    let mut catalog=fs::read_to_string(&catalog_path).ok().and_then(|s|serde_json::from_str::<Value>(&s).ok()).unwrap_or_else(||json!({"name":root.file_name().and_then(|x|x.to_str()).unwrap_or("agent-porter"),"plugins":[]}));
+    let mut catalog = load_catalog(&catalog_path, root)?;
     let entry = catalog_entry(target, name, hash);
     let plugins = catalog
         .get_mut("plugins")
@@ -591,6 +636,33 @@ fn publish_user_config_entry(
     plugins.retain(|p| p.get("name").and_then(Value::as_str) != Some(name));
     plugins.push(entry);
     write_json(&catalog_path, &catalog)
+}
+
+fn load_catalog(path: &Path, root: &Path) -> crate::Result<Value> {
+    if !path.exists() {
+        return Ok(
+            json!({"name":root.file_name().and_then(|x|x.to_str()).unwrap_or("agent-porter"),"plugins":[]}),
+        );
+    }
+    Ok(serde_json::from_str(&fs::read_to_string(path)?)?)
+}
+
+fn remove_catalog_entry(target: Agent, root: &Path, name: &str) -> crate::Result<()> {
+    let path = root.join(if target == Agent::Codex {
+        ".agents/plugins/marketplace.json"
+    } else {
+        ".claude-plugin/marketplace.json"
+    });
+    if !path.exists() {
+        return Ok(());
+    }
+    let mut catalog = load_catalog(&path, root)?;
+    let plugins = catalog
+        .get_mut("plugins")
+        .and_then(Value::as_array_mut)
+        .ok_or("generated marketplace plugins is not an array")?;
+    plugins.retain(|p| p.get("name").and_then(Value::as_str) != Some(name));
+    write_json(&path, &catalog)
 }
 
 /// The hook formats overlap only for command handlers.  Keep that narrow,
@@ -632,6 +704,10 @@ fn portable_hooks(
                 }
                 let mut h = hook.clone();
                 if let Some(cmd) = h.get("command").and_then(Value::as_str) {
+                    if command_has_literal_secret(cmd) {
+                        report.degraded.push(format!("hooks: {event} command omitted because it may contain a literal credential"));
+                        continue;
+                    }
                     h["command"] = Value::String(rewrite_hook_root(cmd, source, target));
                 }
                 handlers.push(h);
@@ -654,6 +730,10 @@ fn rewrite_hook_root(command: &str, source: Agent, target: Agent) -> String {
         command
             .replace("${PLUGIN_ROOT}", "${CLAUDE_PLUGIN_ROOT}")
             .replace("${PLUGIN_DATA}", "${CLAUDE_PLUGIN_DATA}")
+    } else if source == Agent::Claude && target == Agent::Codex {
+        command
+            .replace("${CLAUDE_PLUGIN_ROOT}", "${PLUGIN_ROOT}")
+            .replace("${CLAUDE_PLUGIN_DATA}", "${PLUGIN_DATA}")
     } else {
         command.to_string()
     }
@@ -684,7 +764,7 @@ fn portable_mcp(value: &Value, report: &mut ComponentReport) -> Value {
                 .push(format!("mcp {name}: unsupported transport {transport}"));
             continue;
         }
-        if contains_literal_secret(server) {
+        if !mcp_server_is_safe(server) {
             report.degraded.push(format!(
                 "mcp {name}: literal credential omitted; manual setup required"
             ));
@@ -694,28 +774,69 @@ fn portable_mcp(value: &Value, report: &mut ComponentReport) -> Value {
     }
     json!({"mcpServers":out})
 }
-fn contains_literal_secret(v: &Value) -> bool {
-    match v {
-        Value::Object(m) => m.iter().any(|(k, v)| {
-            let sensitive = [
-                "token",
-                "secret",
-                "password",
-                "authorization",
-                "bearer",
-                "api_key",
-                "apikey",
-            ]
-            .iter()
-            .any(|p| k.to_ascii_lowercase().contains(p));
-            sensitive
-                && v.as_str()
-                    .is_some_and(|s| !s.contains("${") && !s.starts_with('$'))
-                || contains_literal_secret(v)
-        }),
-        Value::Array(a) => a.iter().any(contains_literal_secret),
-        _ => false,
+fn command_has_literal_secret(command: &str) -> bool {
+    let lower = command.to_ascii_lowercase();
+    [
+        "token",
+        "secret",
+        "password",
+        "authorization",
+        "bearer",
+        "api-key",
+        "api_key",
+        "apikey",
+        "ghp_",
+        "sk-",
+        "akia",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+fn env_reference(value: &str) -> bool {
+    value.starts_with('$') || value.contains("${")
+}
+/// Configuration is copied only from an explicitly safe declarative subset:
+/// command/type literals; env-derived args, headers, and env; and URLs without
+/// credentials or query strings. Anything else is manual setup, never a guess.
+fn mcp_server_is_safe(server: &Value) -> bool {
+    let Some(map) = server.as_object() else {
+        return false;
+    };
+    for (key, value) in map {
+        match key.as_str() {
+            "type" | "command" | "cwd" => {
+                if !value.is_string() {
+                    return false;
+                }
+            }
+            "url" => {
+                let Some(url) = value.as_str() else {
+                    return false;
+                };
+                if url.contains('?') || url.contains('@') || command_has_literal_secret(url) {
+                    return false;
+                }
+            }
+            "args" => {
+                if !value
+                    .as_array()
+                    .is_some_and(|a| a.iter().all(|v| v.as_str().is_some_and(env_reference)))
+                {
+                    return false;
+                }
+            }
+            "env" | "headers" => {
+                if !value
+                    .as_object()
+                    .is_some_and(|m| m.values().all(|v| v.as_str().is_some_and(env_reference)))
+                {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
     }
+    true
 }
 
 #[cfg(test)]
@@ -728,6 +849,47 @@ mod tests {
         assert_eq!(
             bundle_name(Agent::Claude, "Acme/Test", "Hi there"),
             "claude-acme-test-hi-there"
+        );
+    }
+
+    #[test]
+    fn mcp_filter_fails_closed_for_literal_args_headers_and_query_credentials() {
+        let mut report = ComponentReport::default();
+        let value = json!({"mcpServers":{
+            "arg":{"type":"stdio","command":"x","args":["--token","literal"]},
+            "header":{"type":"http","url":"https://example.test","headers":{"X-Api-Key":"literal"}},
+            "query":{"type":"http","url":"https://example.test/?api_key=literal"},
+            "safe":{"type":"stdio","command":"x","args":["${SAFE_ARG}"],"env":{"TOKEN":"${TOKEN}"}}
+        }});
+        let output = portable_mcp(&value, &mut report);
+        let servers = output["mcpServers"].as_object().unwrap();
+        assert!(servers.contains_key("safe"));
+        assert!(!servers.contains_key("arg"));
+        assert!(!servers.contains_key("header"));
+        assert!(!servers.contains_key("query"));
+    }
+
+    #[test]
+    fn claude_discovery_uses_enabled_plugins_and_install_paths() {
+        let td = tempfile::tempdir().unwrap();
+        let install = td.path().join("installed");
+        fs::create_dir_all(&install).unwrap();
+        fs::write(
+            td.path().join("installed_plugins.json"),
+            format!(
+                r#"{{"plugins":{{"demo@market":[{{"installPath":"{}"}}]}}}}"#,
+                install.display()
+            ),
+        )
+        .unwrap();
+        fs::write(
+            td.path().join("settings.json"),
+            r#"{"enabledPlugins":{"demo@market":true}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            installed_plugins(Agent::Claude, td.path()),
+            vec![("demo@market".into(), install)]
         );
     }
 }

@@ -50,6 +50,19 @@ pub fn hash_tree(dir: &Path) -> std::io::Result<String> {
     rels.sort();
     let mut hasher = Sha256::new();
     for rel in rels {
+        let top = rel.split('/').next().unwrap_or("");
+        if matches!(
+            top,
+            ".git"
+                | ".svn"
+                | ".hg"
+                | "target"
+                | ".agent-porter.json"
+                | ".claude-plugin"
+                | ".codex-plugin"
+        ) {
+            continue;
+        }
         hash_labeled(&mut hasher, rel.as_bytes(), &fs::read(dir.join(&rel))?);
     }
     Ok(hex(&hasher.finalize()))

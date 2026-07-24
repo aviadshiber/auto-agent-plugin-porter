@@ -702,20 +702,29 @@ fn portable_hooks(
                         .push(format!("hooks: {event} non-command handler omitted"));
                     continue;
                 }
-                let mut h = hook.clone();
-                if let Some(cmd) = h.get("command").and_then(Value::as_str) {
-                    if command_has_literal_secret(cmd) {
-                        report.degraded.push(format!("hooks: {event} command omitted because it may contain a literal credential"));
-                        continue;
-                    }
-                    h["command"] = Value::String(rewrite_hook_root(cmd, source, target));
+                let Some(cmd) = hook.get("command").and_then(Value::as_str) else {
+                    report.degraded.push(format!(
+                        "hooks: {event} command handler omitted because command is missing"
+                    ));
+                    continue;
+                };
+                if command_has_literal_secret(cmd) {
+                    report.degraded.push(format!("hooks: {event} command omitted because it may contain a literal credential"));
+                    continue;
                 }
-                handlers.push(h);
+                let mut h = serde_json::Map::new();
+                h.insert("type".into(), Value::String("command".into()));
+                h.insert(
+                    "command".into(),
+                    Value::String(rewrite_hook_root(cmd, source, target)),
+                );
+                if let Some(timeout) = hook.get("timeout").filter(|v| v.is_u64()) {
+                    h.insert("timeout".into(), timeout.clone());
+                }
+                handlers.push(Value::Object(h));
             }
             if !handlers.is_empty() {
-                let mut g = group.clone();
-                g["hooks"] = Value::Array(handlers);
-                keep.push(g);
+                keep.push(json!({"hooks":handlers}));
             }
         }
         if !keep.is_empty() {
@@ -788,12 +797,24 @@ fn command_has_literal_secret(command: &str) -> bool {
         "ghp_",
         "sk-",
         "akia",
+        "hooks.slack.com/services",
     ]
     .iter()
     .any(|needle| lower.contains(needle))
 }
 fn env_reference(value: &str) -> bool {
-    value.starts_with('$') || value.contains("${")
+    let name = if let Some(inner) = value.strip_prefix("${").and_then(|s| s.strip_suffix('}')) {
+        inner
+    } else if let Some(inner) = value.strip_prefix('$') {
+        inner
+    } else {
+        return false;
+    };
+    !name.is_empty()
+        && name
+            .bytes()
+            .enumerate()
+            .all(|(i, b)| b == b'_' || b.is_ascii_uppercase() || (i > 0 && b.is_ascii_digit()))
 }
 /// Configuration is copied only from an explicitly safe declarative subset:
 /// command/type literals; env-derived args, headers, and env; and URLs without
@@ -804,8 +825,16 @@ fn mcp_server_is_safe(server: &Value) -> bool {
     };
     for (key, value) in map {
         match key.as_str() {
-            "type" | "command" | "cwd" => {
+            "type" => {
                 if !value.is_string() {
+                    return false;
+                }
+            }
+            "command" | "cwd" => {
+                if !value
+                    .as_str()
+                    .is_some_and(|s| !command_has_literal_secret(s))
+                {
                     return false;
                 }
             }
@@ -818,10 +847,12 @@ fn mcp_server_is_safe(server: &Value) -> bool {
                 }
             }
             "args" => {
-                if !value
-                    .as_array()
-                    .is_some_and(|a| a.iter().all(|v| v.as_str().is_some_and(env_reference)))
-                {
+                if !value.as_array().is_some_and(|a| {
+                    a.iter().all(|v| {
+                        v.as_str()
+                            .is_some_and(|s| !command_has_literal_secret(s) || env_reference(s))
+                    })
+                }) {
                     return false;
                 }
             }
@@ -859,6 +890,7 @@ mod tests {
             "arg":{"type":"stdio","command":"x","args":["--token","literal"]},
             "header":{"type":"http","url":"https://example.test","headers":{"X-Api-Key":"literal"}},
             "query":{"type":"http","url":"https://example.test/?api_key=literal"},
+            "glued":{"type":"http","url":"https://example.test","headers":{"Authorization":"Bearer sk-live-secret ${DUMMY}"}},
             "safe":{"type":"stdio","command":"x","args":["${SAFE_ARG}"],"env":{"TOKEN":"${TOKEN}"}}
         }});
         let output = portable_mcp(&value, &mut report);
@@ -867,6 +899,7 @@ mod tests {
         assert!(!servers.contains_key("arg"));
         assert!(!servers.contains_key("header"));
         assert!(!servers.contains_key("query"));
+        assert!(!servers.contains_key("glued"));
     }
 
     #[test]

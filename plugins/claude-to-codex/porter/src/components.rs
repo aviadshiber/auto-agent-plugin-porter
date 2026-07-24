@@ -1,0 +1,733 @@
+//! Target-native compilation for installed plugins and global configuration.
+//!
+//! This module intentionally treats plugins as compiled output, not as a copy
+//! of an agent's private plugin registry.  The target receives a self-contained
+//! local marketplace below its own config directory; its native installer owns
+//! enablement and trust.  Consequently a first run can safely catalogue a
+//! plugin without silently installing executable code.
+
+use crate::agent::Agent;
+use crate::hashing::hash_tree;
+use crate::sync::SyncOptions;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Copy, Debug)]
+pub struct Components {
+    pub skills: bool,
+    pub plugins: bool,
+    pub user_hooks: bool,
+    pub user_mcp: bool,
+}
+impl Components {
+    pub fn all() -> Self {
+        Self {
+            skills: true,
+            plugins: true,
+            user_hooks: true,
+            user_mcp: true,
+        }
+    }
+    pub fn skills_only() -> Self {
+        Self {
+            skills: true,
+            plugins: false,
+            user_hooks: false,
+            user_mcp: false,
+        }
+    }
+    pub fn parse(list: &str) -> Result<Self, String> {
+        let mut out = Self {
+            skills: false,
+            plugins: false,
+            user_hooks: false,
+            user_mcp: false,
+        };
+        for name in list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            match name {
+                "skills" => out.skills = true,
+                "plugins" => out.plugins = true,
+                "user-hooks" => out.user_hooks = true,
+                "user-mcp" => out.user_mcp = true,
+                other => {
+                    return Err(format!(
+                    "unknown component {other:?}; expected skills, plugins, user-hooks, user-mcp"
+                ))
+                }
+            }
+        }
+        if !out.skills && !out.plugins && !out.user_hooks && !out.user_mcp {
+            return Err("--components must not be empty".into());
+        }
+        Ok(out)
+    }
+}
+
+#[derive(Default, Debug, Serialize)]
+pub struct ComponentReport {
+    pub discovered: Vec<String>,
+    pub generated: Vec<String>,
+    pub unchanged: Vec<String>,
+    pub pending_install: Vec<String>,
+    pub refreshed: Vec<String>,
+    pub degraded: Vec<String>,
+    pub skipped: Vec<String>,
+    pub failed: Vec<String>,
+    pub errors: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Installed {
+    #[serde(default)]
+    plugins: Vec<InstalledPlugin>,
+}
+#[derive(Debug, Deserialize)]
+struct InstalledPlugin {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    enabled: Option<bool>,
+}
+
+pub fn sync_non_skills(opts: &SyncOptions) -> crate::Result<ComponentReport> {
+    let mut report = ComponentReport::default();
+    if opts.components.plugins {
+        sync_plugins(opts, &mut report)?;
+    }
+    if opts.components.user_hooks || opts.components.user_mcp {
+        sync_user_config(opts, &mut report)?;
+    }
+    Ok(report)
+}
+
+fn marketplace_name(source: Agent) -> String {
+    format!("agent-porter-from-{}", source.as_str())
+}
+fn bundle_name(source: Agent, marketplace: &str, plugin: &str) -> String {
+    format!("{}-{}-{}", source.as_str(), safe(marketplace), safe(plugin))
+}
+fn safe(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect::<String>()
+        .trim_matches('-')
+        .to_string()
+}
+
+/// Only installed+enabled entries are eligible.  Claude's documented state is
+/// `installed_plugins.json`; a missing state file deliberately means no plugin
+/// discovery, rather than recursively copying cache directories that may hold
+/// disabled or stale plugins.
+fn installed_plugins(source: Agent, source_dir: &Path) -> Vec<(String, PathBuf)> {
+    if source == Agent::Codex {
+        return codex_installed_plugins(source_dir);
+    }
+    let path = source_dir.join("installed_plugins.json");
+    let Ok(text) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(state) = serde_json::from_str::<Installed>(&text) else {
+        return Vec::new();
+    };
+    state
+        .plugins
+        .into_iter()
+        .filter(|p| p.enabled != Some(false) && !p.path.is_empty())
+        .map(|p| {
+            (
+                if p.id.is_empty() {
+                    "local".into()
+                } else {
+                    p.id
+                },
+                PathBuf::from(p.path),
+            )
+        })
+        .collect()
+}
+
+/// Codex stores user configuration in `config.toml`.  Accept both a compact
+/// `plugins.<name> = "/path"` form and table entries with `path`/`enabled`;
+/// unknown entries are ignored rather than guessed.
+fn codex_installed_plugins(source_dir: &Path) -> Vec<(String, PathBuf)> {
+    let Ok(text) = fs::read_to_string(source_dir.join("config.toml")) else {
+        return Vec::new();
+    };
+    simple_toml_sections(&text, "plugins")
+        .into_iter()
+        .filter_map(|(id, entry)| {
+            let path = entry.get("path").cloned();
+            let enabled = entry.get("enabled").map(String::as_str) != Some("false");
+            (enabled && path.is_some()).then(|| (id, PathBuf::from(path.unwrap())))
+        })
+        .collect()
+}
+
+/// Intentionally tiny TOML reader for the two declarative Codex tables that
+/// the porter supports. It accepts `[plugins.name]` / `[mcp_servers.name]`
+/// sections with scalar `key = value` fields, rejects everything else by
+/// omission, and avoids adding a network-resolved dependency to the startup
+/// binary.
+fn simple_toml_sections(text: &str, prefix: &str) -> BTreeMap<String, BTreeMap<String, String>> {
+    let mut output: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    let mut current = None::<String>;
+    for raw in text.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            let section = line[1..line.len() - 1].trim();
+            let needle = format!("{prefix}.");
+            current = section.strip_prefix(&needle).map(unquote_toml);
+            continue;
+        }
+        let Some(name) = current.as_ref() else {
+            continue;
+        };
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        output
+            .entry(name.clone())
+            .or_default()
+            .insert(key.trim().to_string(), unquote_toml(value.trim()));
+    }
+    output
+}
+fn unquote_toml(value: &str) -> String {
+    value
+        .trim()
+        .trim_matches('"')
+        .trim_matches('\'')
+        .to_string()
+}
+
+fn sync_plugins(opts: &SyncOptions, report: &mut ComponentReport) -> crate::Result<()> {
+    let root = opts
+        .target_dir
+        .join("porter-marketplaces")
+        .join(marketplace_name(opts.source));
+    let bundles = root.join("plugins");
+    let mut entries = Vec::new();
+    let mut desired = HashSet::new();
+    for (id, path) in installed_plugins(opts.source, &opts.source_dir) {
+        if !path.is_dir() || !has_manifest(&path, opts.source) {
+            report
+                .skipped
+                .push(format!("plugin {id}: missing targetable manifest"));
+            continue;
+        }
+        let (marketplace, plugin) = split_id(&id, &path);
+        let name = bundle_name(opts.source, &marketplace, &plugin);
+        desired.insert(name.clone());
+        report.discovered.push(name.clone());
+        let hash = match hash_tree(&path) {
+            Ok(h) => h,
+            Err(e) => {
+                report.failed.push(format!("{name}: {e}"));
+                continue;
+            }
+        };
+        let out = bundles.join(&name);
+        let old = read_sidecar_hash(&out);
+        if old.as_deref() == Some(&hash) {
+            report.unchanged.push(name.clone());
+            entries.push(catalog_entry(opts.target, &name, &hash));
+            continue;
+        }
+        if !opts.dry_run {
+            stage_plugin(&path, &out, opts, &name, &id, &hash, report)?;
+        }
+        report.generated.push(name.clone());
+        if old.is_some() && opts.plugin_refresh {
+            report.refreshed.push(name.clone());
+        } else {
+            report
+                .pending_install
+                .push(native_install(opts.target, &root, &name));
+        }
+        entries.push(catalog_entry(opts.target, &name, &hash));
+    }
+    if opts.prune && !opts.dry_run {
+        prune_plugin_bundles(&bundles, opts.source, &desired, report)?;
+    }
+    if !opts.dry_run {
+        publish_catalog(opts.target, &root, entries)?;
+    }
+    Ok(())
+}
+
+fn prune_plugin_bundles(
+    bundles: &Path,
+    source: Agent,
+    desired: &HashSet<String>,
+    report: &mut ComponentReport,
+) -> crate::Result<()> {
+    let Ok(entries) = fs::read_dir(bundles) else {
+        return Ok(());
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() || desired.contains(&entry.file_name().to_string_lossy().to_string()) {
+            continue;
+        }
+        let Some(sidecar) = fs::read_to_string(path.join(".agent-porter.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        else {
+            continue;
+        };
+        if sidecar.get("ported_by").and_then(Value::as_str) == Some(crate::PORTER_ID)
+            && sidecar.get("source_agent").and_then(Value::as_str) == Some(source.as_str())
+            && sidecar.get("kind").is_none()
+        {
+            fs::remove_dir_all(&path)?;
+            report.skipped.push(format!(
+                "pruned stale plugin {}",
+                entry.file_name().to_string_lossy()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn split_id(id: &str, path: &Path) -> (String, String) {
+    let mut it = id.split('@');
+    let first = it.next().unwrap_or("local");
+    let mut parts = first.split('/');
+    let a = parts.next().unwrap_or("local");
+    let b = parts
+        .next()
+        .or_else(|| path.file_name().and_then(|n| n.to_str()))
+        .unwrap_or("plugin");
+    (a.into(), b.into())
+}
+fn has_manifest(path: &Path, source: Agent) -> bool {
+    path.join(match source {
+        Agent::Claude => ".claude-plugin/plugin.json",
+        Agent::Codex => ".codex-plugin/plugin.json",
+    })
+    .is_file()
+}
+fn read_sidecar_hash(out: &Path) -> Option<String> {
+    serde_json::from_str::<Value>(&fs::read_to_string(out.join(".agent-porter.json")).ok()?)
+        .ok()?
+        .get("render_hash")?
+        .as_str()
+        .map(str::to_string)
+}
+fn stage_plugin(
+    src: &Path,
+    out: &Path,
+    opts: &SyncOptions,
+    name: &str,
+    source_key: &str,
+    hash: &str,
+    report: &mut ComponentReport,
+) -> crate::Result<()> {
+    let parent = out.parent().ok_or("bundle has no parent")?;
+    fs::create_dir_all(parent)?;
+    let stage = parent.join(format!(".{}.staging.{}", name, std::process::id()));
+    let _ = fs::remove_dir_all(&stage);
+    fs::create_dir_all(&stage)?;
+    if let Err(e) = copy_bundle(src, src, &stage) {
+        let _ = fs::remove_dir_all(&stage);
+        return Err(e.into());
+    }
+    let manifest_dir = stage.join(if opts.target == Agent::Codex {
+        ".codex-plugin"
+    } else {
+        ".claude-plugin"
+    });
+    fs::create_dir_all(&manifest_dir)?;
+    let manifest = if opts.target == Agent::Codex {
+        json!({"name":name,"version":format!("0.3.0+porter.{}", &hash[..12]),"skills":"./skills/","interface":{"displayName":name,"category":"Developer Tools"}})
+    } else {
+        json!({"name":name,"version":format!("0.3.0+porter.{}", &hash[..12]),"description":"Generated by agent-porter"})
+    };
+    write_json(&manifest_dir.join("plugin.json"), &manifest)?;
+    write_json(
+        &stage.join(".agent-porter.json"),
+        &json!({"ported_by":crate::PORTER_ID,"porter_version":crate::PORTER_VERSION,"source_agent":opts.source.as_str(),"source_key":source_key,"render_hash":hash,"compatibility":report.degraded}),
+    )?;
+    if out.exists() {
+        let old = parent.join(format!(".{}.old.{}", name, std::process::id()));
+        let _ = fs::remove_dir_all(&old);
+        fs::rename(out, &old)?;
+        if let Err(e) = fs::rename(&stage, out) {
+            let _ = fs::rename(&old, out);
+            return Err(e.into());
+        }
+        let _ = fs::remove_dir_all(old);
+    } else {
+        fs::rename(stage, out)?;
+    }
+    Ok(())
+}
+fn copy_bundle(root: &Path, cur: &Path, dst: &Path) -> std::io::Result<()> {
+    for ent in fs::read_dir(cur)? {
+        let ent = ent?;
+        let p = ent.path();
+        let ty = ent.file_type()?;
+        let rel = p.strip_prefix(root).unwrap();
+        let top = rel
+            .components()
+            .next()
+            .and_then(|c| c.as_os_str().to_str())
+            .unwrap_or("");
+        if matches!(
+            top,
+            ".git"
+                | ".svn"
+                | ".hg"
+                | "target"
+                | ".agent-porter.json"
+                | ".claude-plugin"
+                | ".codex-plugin"
+        ) || ty.is_symlink()
+        {
+            continue;
+        }
+        if ty.is_dir() {
+            copy_bundle(root, &p, dst)?;
+        } else if ty.is_file() {
+            let target = dst.join(rel);
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent)?
+            };
+            fs::copy(p, target)?;
+        }
+    }
+    Ok(())
+}
+fn catalog_entry(target: Agent, name: &str, hash: &str) -> Value {
+    if target == Agent::Codex {
+        json!({"name":name,"version":format!("0.3.0+porter.{}",&hash[..12]),"source":"./plugins/".to_string()+name,"policy":{"installation":"AVAILABLE","authentication":"ON_USE","products":["CODEX"]},"category":"Developer Tools"})
+    } else {
+        json!({"name":name,"version":format!("0.3.0+porter.{}",&hash[..12]),"source":"./plugins/".to_string()+name})
+    }
+}
+fn publish_catalog(target: Agent, root: &Path, plugins: Vec<Value>) -> crate::Result<()> {
+    let file = root.join(if target == Agent::Codex {
+        ".agents/plugins/marketplace.json"
+    } else {
+        ".claude-plugin/marketplace.json"
+    });
+    write_json(
+        &file,
+        &json!({"name": root.file_name().and_then(|x|x.to_str()).unwrap_or("agent-porter"), "plugins":plugins}),
+    )
+}
+fn native_install(target: Agent, root: &Path, name: &str) -> String {
+    format!(
+        "{} plugin install {} --marketplace {}",
+        target.as_str(),
+        name,
+        root.display()
+    )
+}
+fn write_json(path: &Path, value: &Value) -> crate::Result<()> {
+    if let Some(p) = path.parent() {
+        fs::create_dir_all(p)?
+    };
+    let temp = path.with_extension("tmp");
+    fs::write(&temp, serde_json::to_vec_pretty(value)?)?;
+    fs::rename(temp, path)?;
+    Ok(())
+}
+
+fn sync_user_config(opts: &SyncOptions, report: &mut ComponentReport) -> crate::Result<()> {
+    let mut source = BTreeMap::new();
+    for filename in ["hooks.json", ".mcp.json", "mcp.json"] {
+        if let Ok(text) = fs::read_to_string(opts.source_dir.join(filename)) {
+            match serde_json::from_str::<Value>(&text) {
+                Ok(v) => {
+                    source.insert(filename, v);
+                }
+                Err(_) => report
+                    .degraded
+                    .push(format!("user-config: malformed {filename}")),
+            }
+        }
+    }
+    if opts.source == Agent::Codex {
+        if let Ok(text) = fs::read_to_string(opts.source_dir.join("config.toml")) {
+            if opts.components.user_mcp {
+                let mcp = simple_toml_sections(&text, "mcp_servers");
+                if !mcp.is_empty() {
+                    let servers = mcp
+                        .into_iter()
+                        .map(|(name, fields)| {
+                            (
+                                name,
+                                Value::Object(
+                                    fields
+                                        .into_iter()
+                                        .map(|(k, v)| (k, Value::String(v)))
+                                        .collect(),
+                                ),
+                            )
+                        })
+                        .collect::<serde_json::Map<_, _>>();
+                    source.insert("config.toml:mcp", json!({"mcpServers":servers}));
+                }
+            }
+        }
+    }
+    if source.is_empty() {
+        return Ok(());
+    }
+    let root = opts
+        .target_dir
+        .join("porter-marketplaces")
+        .join(marketplace_name(opts.source));
+    let name = format!("{}-user-config", opts.source.as_str());
+    let out = root.join("plugins").join(&name);
+    report.discovered.push(name.clone());
+    if !opts.dry_run {
+        let stage = out
+            .parent()
+            .unwrap()
+            .join(format!(".{}.staging.{}", name, std::process::id()));
+        let _ = fs::remove_dir_all(&stage);
+        fs::create_dir_all(&stage)?;
+        write_json(
+            &stage.join(".agent-porter.json"),
+            &json!({"ported_by":crate::PORTER_ID,"porter_version":crate::PORTER_VERSION,"source_agent":opts.source.as_str(),"kind":"user-config","render_hash":hash_config(&source)?}),
+        )?;
+        let manifest_dir = stage.join(if opts.target == Agent::Codex {
+            ".codex-plugin"
+        } else {
+            ".claude-plugin"
+        });
+        let hash = hash_config(&source)?;
+        let manifest = if opts.target == Agent::Codex {
+            json!({"name":name,"version":format!("0.3.0+porter.{}", &hash[..12]),"skills":"./skills/","interface":{"displayName":name,"category":"Developer Tools"}})
+        } else {
+            json!({"name":name,"version":format!("0.3.0+porter.{}", &hash[..12]),"description":"Generated global configuration bridge"})
+        };
+        write_json(&manifest_dir.join("plugin.json"), &manifest)?;
+        if opts.components.user_hooks {
+            if let Some(h) = source.get("hooks.json") {
+                write_json(
+                    &stage.join("hooks/hooks.json"),
+                    &portable_hooks(h, opts.source, opts.target, report),
+                )?;
+            }
+        }
+        if opts.components.user_mcp {
+            for k in [".mcp.json", "mcp.json", "config.toml:mcp"] {
+                if let Some(m) = source.get(k) {
+                    write_json(&stage.join(".mcp.json"), &portable_mcp(m, report))?;
+                    break;
+                }
+            }
+        }
+        if out.exists() {
+            let old = out.parent().unwrap().join(format!(".{}.old", name));
+            let _ = fs::remove_dir_all(&old);
+            fs::rename(&out, &old)?;
+            if let Err(e) = fs::rename(&stage, &out) {
+                let _ = fs::rename(&old, &out);
+                return Err(e.into());
+            }
+            let _ = fs::remove_dir_all(old);
+        } else {
+            fs::rename(stage, &out)?;
+        }
+    }
+    report.generated.push(name.clone());
+    report
+        .pending_install
+        .push(native_install(opts.target, &root, &name));
+    if !opts.dry_run {
+        publish_user_config_entry(opts.target, &root, &name, &hash_config(&source)?)?;
+    }
+    Ok(())
+}
+
+fn hash_config(source: &BTreeMap<&str, Value>) -> crate::Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    for (name, value) in source {
+        hasher.update(name.as_bytes());
+        hasher.update([0]);
+        hasher.update(serde_json::to_vec(value)?);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+/// Merge the synthetic bundle into the already-published plugin catalogue.
+/// This keeps component ordering irrelevant and makes the install command real.
+fn publish_user_config_entry(
+    target: Agent,
+    root: &Path,
+    name: &str,
+    hash: &str,
+) -> crate::Result<()> {
+    let catalog_path = root.join(if target == Agent::Codex {
+        ".agents/plugins/marketplace.json"
+    } else {
+        ".claude-plugin/marketplace.json"
+    });
+    let mut catalog=fs::read_to_string(&catalog_path).ok().and_then(|s|serde_json::from_str::<Value>(&s).ok()).unwrap_or_else(||json!({"name":root.file_name().and_then(|x|x.to_str()).unwrap_or("agent-porter"),"plugins":[]}));
+    let entry = catalog_entry(target, name, hash);
+    let plugins = catalog
+        .get_mut("plugins")
+        .and_then(Value::as_array_mut)
+        .ok_or("generated marketplace plugins is not an array")?;
+    plugins.retain(|p| p.get("name").and_then(Value::as_str) != Some(name));
+    plugins.push(entry);
+    write_json(&catalog_path, &catalog)
+}
+
+/// The hook formats overlap only for command handlers.  Keep that narrow,
+/// auditable intersection and report every omitted handler/event rather than
+/// creating an executable approximation.
+fn portable_hooks(
+    value: &Value,
+    source: Agent,
+    target: Agent,
+    report: &mut ComponentReport,
+) -> Value {
+    let mut events = serde_json::Map::new();
+    let allowed = ["SessionStart", "PreToolUse", "PostToolUse", "Stop"];
+    let Some(root) = value.get("hooks").and_then(Value::as_object) else {
+        report.degraded.push("hooks: expected hooks object".into());
+        return json!({"hooks":{}});
+    };
+    for (event, groups) in root {
+        if !allowed.contains(&event.as_str()) {
+            report
+                .degraded
+                .push(format!("hooks: unsupported event {event}"));
+            continue;
+        }
+        let mut keep = Vec::new();
+        for group in groups.as_array().into_iter().flatten() {
+            let mut handlers = Vec::new();
+            for hook in group
+                .get("hooks")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                if hook.get("type").and_then(Value::as_str) != Some("command") {
+                    report
+                        .degraded
+                        .push(format!("hooks: {event} non-command handler omitted"));
+                    continue;
+                }
+                let mut h = hook.clone();
+                if let Some(cmd) = h.get("command").and_then(Value::as_str) {
+                    h["command"] = Value::String(rewrite_hook_root(cmd, source, target));
+                }
+                handlers.push(h);
+            }
+            if !handlers.is_empty() {
+                let mut g = group.clone();
+                g["hooks"] = Value::Array(handlers);
+                keep.push(g);
+            }
+        }
+        if !keep.is_empty() {
+            events.insert(event.clone(), Value::Array(keep));
+        }
+    }
+    json!({"hooks":events})
+}
+
+fn rewrite_hook_root(command: &str, source: Agent, target: Agent) -> String {
+    if source == Agent::Codex && target == Agent::Claude {
+        command
+            .replace("${PLUGIN_ROOT}", "${CLAUDE_PLUGIN_ROOT}")
+            .replace("${PLUGIN_DATA}", "${CLAUDE_PLUGIN_DATA}")
+    } else {
+        command.to_string()
+    }
+}
+
+/// Reject literal secret-like values. Environment references are safe to carry
+/// because they do not disclose or silently install a credential.
+fn portable_mcp(value: &Value, report: &mut ComponentReport) -> Value {
+    let servers = value
+        .get("mcpServers")
+        .or_else(|| value.get("mcp_servers"))
+        .and_then(Value::as_object);
+    let Some(servers) = servers else {
+        report
+            .degraded
+            .push("mcp: expected mcpServers object".into());
+        return json!({"mcpServers":{}});
+    };
+    let mut out = serde_json::Map::new();
+    for (name, server) in servers {
+        let transport = server
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("stdio");
+        if !matches!(transport, "stdio" | "http" | "streamable-http") {
+            report
+                .degraded
+                .push(format!("mcp {name}: unsupported transport {transport}"));
+            continue;
+        }
+        if contains_literal_secret(server) {
+            report.degraded.push(format!(
+                "mcp {name}: literal credential omitted; manual setup required"
+            ));
+            continue;
+        }
+        out.insert(name.clone(), server.clone());
+    }
+    json!({"mcpServers":out})
+}
+fn contains_literal_secret(v: &Value) -> bool {
+    match v {
+        Value::Object(m) => m.iter().any(|(k, v)| {
+            let sensitive = [
+                "token",
+                "secret",
+                "password",
+                "authorization",
+                "bearer",
+                "api_key",
+                "apikey",
+            ]
+            .iter()
+            .any(|p| k.to_ascii_lowercase().contains(p));
+            sensitive
+                && v.as_str()
+                    .is_some_and(|s| !s.contains("${") && !s.starts_with('$'))
+                || contains_literal_secret(v)
+        }),
+        Value::Array(a) => a.iter().any(contains_literal_secret),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn components_parse_and_names_are_stable() {
+        let c = Components::parse("skills,plugins").unwrap();
+        assert!(c.skills && c.plugins && !c.user_mcp);
+        assert_eq!(
+            bundle_name(Agent::Claude, "Acme/Test", "Hi there"),
+            "claude-acme-test-hi-there"
+        );
+    }
+}

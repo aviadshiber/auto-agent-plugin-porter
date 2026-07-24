@@ -6,14 +6,14 @@
       "email": "aviad.s@taboola.com"
     },
     "description": "Port skills, plugins, and hooks between Claude Code and OpenAI Codex CLI automatically, from a single source of truth, with no double maintenance. Install the porter for your agent and the other agent's skills appear natively on every session start.",
-    "version": "0.2.0",
+    "version": "0.3.0",
     "pluginRoot": "./plugins"
   },
   "plugins": [
     {
       "name": "codex-to-claude",
-      "version": "0.2.0",
-      "description": "Run INSIDE Claude Code: on every session start, mirror your OpenAI Codex CLI skills into Claude so they work natively — no duplicate authoring. Requires the Rust toolchain (builds a fast porter binary on first run).",
+      "version": "0.3.0",
+      "description": "Run INSIDE Claude Code: mirror enabled OpenAI Codex CLI skills, installed plugins, global hooks, and MCP configuration into target-native Claude bundles with visible compatibility reports. Requires the Rust toolchain.",
       "category": "development",
       "keywords": [
         "codex",
@@ -30,8 +30,8 @@
     },
     {
       "name": "claude-to-codex",
-      "version": "0.2.0",
-      "description": "Run INSIDE OpenAI Codex CLI: mirror your Claude Code skills into Codex so they work natively — no duplicate authoring. One-time bootstrap installs a session-start hook (you approve it once); requires the Rust toolchain.",
+      "version": "0.3.0",
+      "description": "Run INSIDE OpenAI Codex CLI: mirror enabled Claude Code skills, installed plugins, global hooks, and MCP configuration into target-native Codex bundles with native review and visible compatibility reports. Requires the Rust toolchain.",
       "category": "development",
       "keywords": [
         "claude",

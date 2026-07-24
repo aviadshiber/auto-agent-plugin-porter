@@ -32,8 +32,9 @@ codex plugin marketplace add aviadshiber/auto-agent-plugin-porter
 codex plugin add claude-to-codex@auto-agent-plugin-porter
 ```
 
-Then, inside Codex, run the skill once (`claude-to-codex`) to bootstrap — it
-builds the porter and installs a session-start hook you approve once (see below).
+Codex discovers the bundled session-start hook and reviews it using its native
+hash-based trust flow. Newly generated ported plugins are only catalogued: the
+porter prints the exact `codex plugin install …` command for your review.
 
 ## Two things to know before you install
 
@@ -42,12 +43,9 @@ builds the porter and installs a session-start hook you approve once (see below)
    first run (cached thereafter; the steady-state path never invokes `cargo`).
    Install from <https://rustup.rs>. If Rust is missing, the porter prints a note
    and exits cleanly — your session is never blocked.
-2. **The Codex direction needs a one-time trust.** Codex gates hooks behind
-   explicit user trust and (on current versions) does not load a hook shipped
-   inside a plugin manifest. So `claude-to-codex` registers a **user-level**
-   session-start hook and Codex prompts you to **trust it once**. The porter
-   never bypasses that trust. The Claude direction (`codex-to-claude`) is
-   seamless — a bundled hook runs automatically with no extra step.
+2. **Hooks retain native trust.** Codex reviews the bundled hook by content
+   hash; the porter never writes a trust store. Legacy user-level porter hooks
+   remain supported as a deprecated fallback and never replace unrelated hooks.
 
 ## How it works
 
@@ -98,9 +96,10 @@ any budget retained for malformed sources; unchanged session starts stay quiet.
 
 ## Scope of this release
 
-- Ports **user-level skills**. Plugin-bundled skills and full plugin components
-  (commands, agents, MCP servers) and **hook porting** are planned follow-ups;
-  the engine is structured to add them.
+The default pipeline reconciles `skills`, enabled installed `plugins`,
+`user-hooks`, and `user-mcp`. Generated plugins live in a porter-owned local
+marketplace under the target config directory; source registries are never
+modified. Unsupported or malformed items are skipped with a visible report.
 - Windows: the Rust binary and PowerShell wrappers are cross-platform; the
   Claude hook wiring is verified on macOS/Linux and uses the bash wrapper (Git
   Bash on Windows).

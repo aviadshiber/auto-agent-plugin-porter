@@ -1,6 +1,7 @@
 //! The one-way, hash-gated, loop-safe skill sync engine.
 
 use crate::agent::Agent;
+use crate::components::{self, ComponentReport, Components};
 use crate::frontmatter;
 use crate::hashing::{hash_rendered_mirror, translated_source_paths};
 use serde_yaml::Value;
@@ -30,6 +31,8 @@ pub struct SyncOptions {
     pub dry_run: bool,
     /// When true, remove target mirrors whose source skill no longer exists.
     pub prune: bool,
+    pub components: Components,
+    pub plugin_refresh: bool,
 }
 
 /// What a sync run did, bucketed. Per-skill failures land in `errors` and do
@@ -48,6 +51,7 @@ pub struct SyncReport {
     /// Present when Claude→Codex descriptions exceeded the porter's
     /// corpus-wide budget and were compacted for model-visible discovery.
     pub description_compaction: Option<DescriptionCompaction>,
+    pub components: Vec<ComponentReport>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -171,6 +175,24 @@ fn resolve_for_containment(path: &Path) -> PathBuf {
 /// Run one source → target sync.
 pub fn sync(opts: &SyncOptions) -> crate::Result<SyncReport> {
     let mut report = SyncReport::default();
+    let source_root = resolve_for_containment(&opts.source_dir);
+    let target_root = resolve_for_containment(&opts.target_dir);
+    if source_root == target_root
+        || source_root.starts_with(&target_root)
+        || target_root.starts_with(&source_root)
+    {
+        return Err(format!("source and target configuration directories overlap (source={}, target={}); they must be entirely separate", opts.source_dir.display(), opts.target_dir.display()).into());
+    }
+    if opts.components.plugins || opts.components.user_hooks || opts.components.user_mcp {
+        let component_report = components::sync_non_skills(opts)?;
+        report
+            .errors
+            .extend(component_report.errors.iter().cloned());
+        report.components.push(component_report);
+    }
+    if !opts.components.skills {
+        return Ok(report);
+    }
     let src_skills = opts.source_dir.join("skills");
     let dst_skills = opts.target_dir.join("skills");
 

@@ -1,6 +1,7 @@
 //! End-to-end sync tests over real temp directories.
 
 use agent_porter::agent::Agent;
+use agent_porter::components::Components;
 use agent_porter::frontmatter;
 use agent_porter::sync::{sync, SyncOptions};
 use std::fs;
@@ -31,6 +32,8 @@ fn opts(source: Agent, target: Agent, sdir: &Path, tdir: &Path) -> SyncOptions {
         target_dir: tdir.to_path_buf(),
         dry_run: false,
         prune: true,
+        components: Components::skills_only(),
+        plugin_refresh: true,
     }
 }
 

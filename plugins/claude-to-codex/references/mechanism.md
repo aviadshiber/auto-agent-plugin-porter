@@ -1,38 +1,30 @@
 # claude-to-codex — mechanism, trust, markers, troubleshooting
 
-## Why a bootstrap instead of a plugin hook
+## Native bundled hook and legacy fallback
 
-On the Codex CLI verified during design (0.144.1):
+Codex 0.145+ discovers this plugin's `hooks/hooks.json` and reviews its command
+using native, hash-based trust. The bundled hook runs the full component
+pipeline; changed hook content is deliberately re-reviewed by Codex. The porter
+never writes a trust store or passes a bypass flag.
 
-- The plugin-manifest validator **rejects** a `hooks` key in
-  `.codex-plugin/plugin.json`, and plugin-bundled hook auto-discovery is
-  unverified.
-- Hooks are gated behind **explicit trust** (a persisted hash). Installing or
-  enabling a plugin does **not** trust its hooks.
-
-So the reliable, honest path is a one-time bootstrap that registers a
-**user-level** `SessionStart` hook in `~/.codex/hooks.json` (the same file Codex
-already honors for user hooks) and lets Codex prompt you to trust it. The porter
-**never** passes `--dangerously-bypass-hook-trust` or writes the trust store —
-that would be silent arbitrary-code execution.
+The older bootstrap remains a deprecated fallback for older Codex releases. It
+only merges a porter-owned user hook and never replaces unrelated user hooks.
 
 ## Pipeline
 
 ```
-Bootstrap (once):  scripts/porter-bootstrap.sh
-  → scripts/porter-build.sh                      (build + cache the binary)
-  → agent-porter install-codex-hook --porter-bin <cached binary>
-        → merge a SessionStart entry into ~/.codex/hooks.json:
-            "<cached binary>" sync --source claude --target codex
-  → agent-porter sync --source claude --target codex   (initial sync)
+Bundled SessionStart hook: hooks/hooks.json
+  → scripts/porter-sync.sh --source claude --target codex
+  → agent-porter sync (skills, plugins, user-hooks, user-mcp)
 
-Every session after trust:  the user-level hook runs the cached binary directly.
+Every session after trust: the bundled hook runs the cached binary. New
+generated plugins are catalogued in a porter-owned marketplace and must be
+installed with the printed native command; later source changes refresh on the
+following session.
 ```
 
-The hook points at the **cached binary** (a stable path under the plugin data
-dir), not at a versioned plugin script — so it keeps working across sessions.
-After you **upgrade the plugin**, re-run the bootstrap to rebuild the binary and
-refresh the hook.
+The deprecated fallback points at the **cached binary** (a stable path under
+the plugin data dir), not at a versioned plugin script.
 
 ## Config-dir resolution (cross-platform)
 
@@ -116,9 +108,15 @@ characters; ordinary no-op session starts remain quiet.
 - **Remove the hook** — edit `~/.codex/hooks.json` and delete the porter
   `SessionStart` entry.
 
-## Scope (this release)
+## Components and compatibility
 
-- Ports **user-level skills** (`<config>/skills/`). Plugin-bundled skills and
-  full plugin components (commands, agents, MCP servers) are **not** ported yet.
-- Does **not** yet port hooks across agents.
-- These are tracked as follow-ups; the engine is structured to add them.
+`sync` defaults to `skills,plugins,user-hooks,user-mcp`; restrict it with
+`--components` or inspect available state with `doctor --json`. Source plugins
+must be explicit installed/enabled entries, never merely cache files. The
+compiler excludes symlinks and source manifests, creates target-native
+manifests plus `.agent-porter.json` provenance, and publishes its catalogue
+only after complete staged bundles are in place.
+
+Only shared command-hook events and command handlers are portable. MCP stdio,
+HTTP/streamable HTTP and environment references are retained; literal secret
+values and unsupported transports are omitted with a degradation report.

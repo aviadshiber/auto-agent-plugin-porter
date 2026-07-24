@@ -797,7 +797,6 @@ fn command_has_literal_secret(command: &str) -> bool {
         "ghp_",
         "sk-",
         "akia",
-        "hooks.slack.com/services",
     ]
     .iter()
     .any(|needle| lower.contains(needle))
@@ -842,7 +841,7 @@ fn mcp_server_is_safe(server: &Value) -> bool {
                 let Some(url) = value.as_str() else {
                     return false;
                 };
-                if url.contains('?') || url.contains('@') || command_has_literal_secret(url) {
+                if !safe_literal_url(url) {
                     return false;
                 }
             }
@@ -868,6 +867,37 @@ fn mcp_server_is_safe(server: &Value) -> bool {
         }
     }
     true
+}
+
+/// Literal remote endpoints are accepted only when they are ordinary HTTP(S)
+/// origins or shallow paths. Queries, user-info, fragments, opaque-looking
+/// path segments, and webhook-shaped multi-segment paths are manual setup.
+/// This deliberately uses no provider names: a porter cannot know which
+/// service owns a credential embedded in a URL path.
+fn safe_literal_url(url: &str) -> bool {
+    if command_has_literal_secret(url)
+        || !matches!(url.split("://").next(), Some("http") | Some("https"))
+    {
+        return false;
+    }
+    let Some((_, rest)) = url.split_once("://") else {
+        return false;
+    };
+    if rest.contains('?') || rest.contains('@') || rest.contains('#') {
+        return false;
+    }
+    let path = rest.split_once('/').map(|(_, p)| p).unwrap_or("");
+    let segments = path
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>();
+    segments.len() <= 2
+        && segments.iter().all(|segment| {
+            segment.len() < 24
+                || !segment
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        })
 }
 
 #[cfg(test)]

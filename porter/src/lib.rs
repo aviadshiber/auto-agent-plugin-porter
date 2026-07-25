@@ -18,6 +18,7 @@
 //!     macOS, Linux, and Windows.
 
 pub mod agent;
+pub mod components;
 pub mod frontmatter;
 pub mod hashing;
 pub mod hooks;

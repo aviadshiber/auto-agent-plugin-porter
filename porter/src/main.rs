@@ -11,6 +11,7 @@
 //! skill), reporting failures on stderr.
 
 use agent_porter::agent::Agent;
+use agent_porter::components::Components;
 use agent_porter::hooks::{self, InstallOptions};
 use agent_porter::sync::{self, SyncOptions};
 use std::path::PathBuf;
@@ -31,7 +32,7 @@ fn run(args: &[String]) -> agent_porter::Result<ExitCode> {
     match args.first().map(String::as_str) {
         Some("sync") => cmd_sync(&args[1..]),
         Some("install-codex-hook") => cmd_install_codex_hook(&args[1..]),
-        Some("doctor") => cmd_doctor(),
+        Some("doctor") => cmd_doctor(&args[1..]),
         Some("--version") | Some("-V") => {
             println!("agent-porter {}", agent_porter::PORTER_VERSION);
             Ok(ExitCode::SUCCESS)
@@ -71,6 +72,13 @@ fn cmd_sync(args: &[String]) -> agent_porter::Result<ExitCode> {
         target_dir,
         dry_run: has_flag(args, "dry-run"),
         prune: !has_flag(args, "no-prune"),
+        components: match get_opt(args, "components") {
+            Some(list) => {
+                Components::parse(&list).map_err(|e| -> Box<dyn std::error::Error> { e.into() })?
+            }
+            None => Components::all(),
+        },
+        plugin_refresh: !has_flag(args, "no-plugin-refresh"),
     };
 
     let report = sync::sync(&opts)?;
@@ -117,17 +125,25 @@ fn cmd_install_codex_hook(args: &[String]) -> agent_porter::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn cmd_doctor() -> agent_porter::Result<ExitCode> {
-    println!("agent-porter {}", agent_porter::PORTER_VERSION);
+fn cmd_doctor(args: &[String]) -> agent_porter::Result<ExitCode> {
+    let mut rows = Vec::new();
     for a in [Agent::Claude, Agent::Codex] {
         match a.config_dir() {
-            Ok(d) => println!(
-                "  {:<7} config: {}  (skills dir present: {})",
-                a.as_str(),
-                d.display(),
-                d.join("skills").is_dir()
-            ),
-            Err(e) => println!("  {:<7} config: <unresolved: {e}>", a.as_str()),
+            Ok(d) => rows.push(serde_json::json!({"agent":a.as_str(),"config":d,"skills_present":d.join("skills").is_dir(),"plugins_state_present":d.join("installed_plugins.json").is_file(),"hooks_present":d.join("hooks.json").is_file(),"mcp_present":d.join(".mcp.json").is_file() })),
+            Err(e) => rows.push(serde_json::json!({"agent":a.as_str(),"error":e})),
+        }
+    }
+    if has_flag(args, "json") {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(
+                &serde_json::json!({"porter_version":agent_porter::PORTER_VERSION,"components":["skills","plugins","user-hooks","user-mcp"],"agents":rows})
+            )?
+        );
+    } else {
+        println!("agent-porter {}", agent_porter::PORTER_VERSION);
+        for row in rows {
+            println!("  {}", row);
         }
     }
     Ok(ExitCode::SUCCESS)
@@ -140,13 +156,15 @@ fn print_help() {
          USAGE:\n\
          \x20 agent-porter sync --source <claude|codex> --target <claude|codex> [options]\n\
          \x20 agent-porter install-codex-hook [--codex-home DIR] [--porter-bin PATH] [--dry-run]\n\
-         \x20 agent-porter doctor\n\
+         \x20 agent-porter doctor [--json]\n\
          \n\
          SYNC OPTIONS:\n\
          \x20 --source-dir DIR   override the source agent config dir (default: resolved from env)\n\
          \x20 --target-dir DIR   override the target agent config dir\n\
          \x20 --dry-run          compute the plan, write nothing\n\
          \x20 --no-prune         keep mirrors whose source skill was deleted\n\
+         \x20 --components LIST  comma-separated: skills,plugins,user-hooks,user-mcp\n\
+         \x20 --no-plugin-refresh  catalogue generated plugins without refresh requests\n\
          \x20 --quiet            suppress the summary line",
         agent_porter::PORTER_VERSION
     );

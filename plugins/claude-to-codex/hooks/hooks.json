@@ -1,0 +1,16 @@
+{
+  "description": "Keep enabled Claude configuration synchronized into Codex at session start. Codex reviews this hook by content hash.",
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash \"${PLUGIN_ROOT}/scripts/porter-sync.sh\" --source claude --target codex",
+            "timeout": 300
+          }
+        ]
+      }
+    ]
+  }
+}

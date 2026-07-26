@@ -20,11 +20,20 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The porter release policy compares the PR with its merge base.
+          fetch-depth: 0
 
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+
+      - name: Porter changes include a release version bump
+        if: github.event_name == 'pull_request'
+        run: >-
+          python3 scripts/check-porter-version-bump.py
+          "${{ github.event.pull_request.base.sha }}"
 
       - name: Install toolchain deps
         run: |

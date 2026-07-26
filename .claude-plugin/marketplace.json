@@ -6,7 +6,7 @@
   },
   "metadata": {
     "description": "Port skills, plugins, and hooks between Claude Code and OpenAI Codex CLI automatically, from a single source of truth, with no double maintenance. Install the porter for your agent and the other agent's skills appear natively on every session start.",
-    "version": "0.3.0",
+    "version": "0.4.0",
     "pluginRoot": "./plugins"
   },
   "plugins": [
@@ -14,7 +14,7 @@
       "name": "codex-to-claude",
       "source": "./plugins/codex-to-claude",
       "description": "Run INSIDE Claude Code: mirror enabled OpenAI Codex CLI skills, installed plugins, global hooks, and MCP configuration into target-native Claude bundles with visible compatibility reports. Requires the Rust toolchain.",
-      "version": "0.3.0",
+      "version": "0.4.0",
       "keywords": [
         "codex",
         "claude",

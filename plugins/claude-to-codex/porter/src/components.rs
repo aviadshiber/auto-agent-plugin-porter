@@ -11,7 +11,7 @@ use crate::hashing::hash_tree;
 use crate::sync::SyncOptions;
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -75,6 +75,12 @@ pub struct ComponentReport {
     pub refreshed: Vec<String>,
     pub degraded: Vec<String>,
     pub skipped: Vec<String>,
+    /// Source plugins suppressed by an enabled target-native plugin with the
+    /// same manifest name. Entries include the native manifest path.
+    pub skipped_native_plugin: Vec<String>,
+    /// Porter bundles removed because their source plugin became native.
+    pub pruned_native_plugin: Vec<String>,
+    pub native_inventory_warnings: Vec<String>,
     pub failed: Vec<String>,
     pub errors: Vec<String>,
 }
@@ -163,14 +169,46 @@ fn codex_installed_plugins(source_dir: &Path) -> Vec<(String, PathBuf)> {
     let Ok(text) = fs::read_to_string(source_dir.join("config.toml")) else {
         return Vec::new();
     };
+    let marketplaces = simple_toml_sections(&text, "plugin_marketplaces");
     simple_toml_sections(&text, "plugins")
         .into_iter()
         .filter_map(|(id, entry)| {
-            let path = entry.get("path").cloned();
+            let path = entry.get("path").cloned().or_else(|| {
+                let market = entry.get("marketplace")?;
+                let root = marketplaces
+                    .get(market)?
+                    .get("path")
+                    .or_else(|| marketplaces.get(market)?.get("source"))?;
+                let catalog = root_path(source_dir, root).join(".agents/plugins/marketplace.json");
+                let text = fs::read_to_string(catalog).ok()?;
+                let catalog: Value = serde_json::from_str(&text).ok()?;
+                let source = catalog
+                    .get("plugins")?
+                    .as_array()?
+                    .iter()
+                    .find(|v| v.get("name").and_then(Value::as_str) == Some(id.as_str()))?
+                    .get("source")?
+                    .as_str()?;
+                Some(
+                    root_path(source_dir, root)
+                        .join(source)
+                        .to_string_lossy()
+                        .to_string(),
+                )
+            });
             let enabled = entry.get("enabled").map(String::as_str) != Some("false");
             (enabled && path.is_some()).then(|| (id, PathBuf::from(path.unwrap())))
         })
         .collect()
+}
+
+fn root_path(config_dir: &Path, raw: &str) -> PathBuf {
+    let path = PathBuf::from(raw);
+    if path.is_absolute() {
+        path
+    } else {
+        config_dir.join(path)
+    }
 }
 
 /// Intentionally tiny TOML reader for the two declarative Codex tables that
@@ -221,6 +259,8 @@ fn sync_plugins(opts: &SyncOptions, report: &mut ComponentReport) -> crate::Resu
     let bundles = root.join("plugins");
     let mut entries = Vec::new();
     let mut desired = HashSet::new();
+    let native = target_native_plugins(opts, report);
+    let mut suppressed = HashMap::new();
     for (id, path) in installed_plugins(opts.source, &opts.source_dir) {
         if is_porter_bundle(&path) {
             report
@@ -228,14 +268,22 @@ fn sync_plugins(opts: &SyncOptions, report: &mut ComponentReport) -> crate::Resu
                 .push(format!("plugin {id}: porter-generated source"));
             continue;
         }
-        if !path.is_dir() || !has_manifest(&path, opts.source) {
+        let Some(manifest_name) = manifest_name(&path, opts.source) else {
             report
                 .skipped
                 .push(format!("plugin {id}: missing targetable manifest"));
             continue;
-        }
+        };
         let (marketplace, plugin) = split_id(&id, &path);
         let name = bundle_name(opts.source, &marketplace, &plugin);
+        if let Some(native_path) = native.get(&manifest_name) {
+            report.skipped_native_plugin.push(format!(
+                "{manifest_name}; native plugin found at {}",
+                native_path.display()
+            ));
+            suppressed.insert(name, native_path.clone());
+            continue;
+        }
         desired.insert(name.clone());
         report.discovered.push(name.clone());
         let hash = match hash_tree(&path) {
@@ -268,8 +316,15 @@ fn sync_plugins(opts: &SyncOptions, report: &mut ComponentReport) -> crate::Resu
         }
         entries.push(catalog_entry(opts.target, &name, &hash));
     }
-    if opts.prune && !opts.dry_run {
-        if let Err(e) = prune_plugin_bundles(&bundles, opts.source, &desired, report) {
+    if opts.prune {
+        if let Err(e) = prune_plugin_bundles(
+            &bundles,
+            opts.source,
+            &desired,
+            &suppressed,
+            opts.dry_run,
+            report,
+        ) {
             report.errors.push(format!("plugin prune: {e}"));
         }
     }
@@ -296,6 +351,8 @@ fn prune_plugin_bundles(
     bundles: &Path,
     source: Agent,
     desired: &HashSet<String>,
+    suppressed: &HashMap<String, PathBuf>,
+    dry_run: bool,
     report: &mut ComponentReport,
 ) -> crate::Result<()> {
     let Ok(entries) = fs::read_dir(bundles) else {
@@ -316,11 +373,19 @@ fn prune_plugin_bundles(
             && sidecar.get("source_agent").and_then(Value::as_str) == Some(source.as_str())
             && sidecar.get("kind").is_none()
         {
-            fs::remove_dir_all(&path)?;
-            report.skipped.push(format!(
-                "pruned stale plugin {}",
-                entry.file_name().to_string_lossy()
-            ));
+            if !dry_run {
+                fs::remove_dir_all(&path)?;
+            }
+            let bundle = entry.file_name().to_string_lossy().to_string();
+            report
+                .skipped
+                .push(format!("pruned stale plugin {}", bundle));
+            if let Some(native) = suppressed.get(&bundle) {
+                report.pruned_native_plugin.push(format!(
+                    "{bundle}; native plugin found at {}",
+                    native.display()
+                ));
+            }
         }
     }
     Ok(())
@@ -337,12 +402,40 @@ fn split_id(id: &str, path: &Path) -> (String, String) {
         .unwrap_or("plugin");
     (a.into(), b.into())
 }
-fn has_manifest(path: &Path, source: Agent) -> bool {
-    path.join(match source {
+fn manifest_name(path: &Path, source: Agent) -> Option<String> {
+    let path = path.join(match source {
         Agent::Claude => ".claude-plugin/plugin.json",
         Agent::Codex => ".codex-plugin/plugin.json",
-    })
-    .is_file()
+    });
+    serde_json::from_str::<Value>(&fs::read_to_string(path).ok()?)
+        .ok()?
+        .get("name")?
+        .as_str()
+        .map(str::to_string)
+}
+
+/// Build the enabled target-native plugin inventory.  The existing state
+/// readers cover Claude's plugin state and Codex's config; porter bundles are
+/// outputs and must never cause suppression.
+fn target_native_plugins(
+    opts: &SyncOptions,
+    report: &mut ComponentReport,
+) -> HashMap<String, PathBuf> {
+    let mut out = HashMap::new();
+    for (id, path) in installed_plugins(opts.target, &opts.target_dir) {
+        if is_porter_bundle(&path) {
+            continue;
+        }
+        match manifest_name(&path, opts.target) {
+            Some(name) => {
+                out.entry(name).or_insert(path);
+            }
+            None => report
+                .native_inventory_warnings
+                .push(format!("native plugin {id}: missing or malformed manifest")),
+        }
+    }
+    out
 }
 fn read_sidecar_hash(out: &Path) -> Option<String> {
     serde_json::from_str::<Value>(&fs::read_to_string(out.join(".agent-porter.json")).ok()?)
@@ -953,6 +1046,28 @@ mod tests {
         assert_eq!(
             installed_plugins(Agent::Claude, td.path()),
             vec![("demo@market".into(), install)]
+        );
+    }
+
+    #[test]
+    fn codex_discovery_resolves_enabled_plugin_from_marketplace_source() {
+        let td = tempfile::tempdir().unwrap();
+        let market = td.path().join("market");
+        let plugin = market.join("plugins/demo");
+        fs::create_dir_all(&plugin).unwrap();
+        fs::create_dir_all(market.join(".agents/plugins")).unwrap();
+        fs::write(
+            market.join(".agents/plugins/marketplace.json"),
+            r#"{"plugins":[{"name":"demo","source":"./plugins/demo"}]}"#,
+        )
+        .unwrap();
+        fs::write(
+            td.path().join("config.toml"),
+            format!("[plugin_marketplaces.store]\npath = \"{}\"\n[plugins.demo]\nmarketplace = \"store\"\nenabled = true\n", market.display()),
+        ).unwrap();
+        assert_eq!(
+            codex_installed_plugins(td.path()),
+            vec![("demo".into(), plugin)]
         );
     }
 }

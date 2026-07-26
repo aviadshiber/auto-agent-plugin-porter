@@ -34,6 +34,7 @@ fn opts(source: Agent, target: Agent, sdir: &Path, tdir: &Path) -> SyncOptions {
         prune: true,
         components: Components::skills_only(),
         plugin_refresh: true,
+        native_skill_roots: Vec::new(),
     }
 }
 
@@ -180,6 +181,127 @@ fn prune_removes_mirror_when_source_deleted() {
     let report = sync(&opts(Agent::Codex, Agent::Claude, src.path(), dst.path())).unwrap();
     assert_eq!(report.pruned, vec!["codex-foo".to_string()]);
     assert!(!dst.path().join("skills/codex-foo").exists());
+}
+
+#[test]
+fn exact_native_skill_match_skips_and_prunes_only_porter_mirror() {
+    let src = tempfile::tempdir().unwrap();
+    let dst = tempfile::tempdir().unwrap();
+    let native = tempfile::tempdir().unwrap();
+    make_skill(
+        src.path(),
+        "candlekeep",
+        "name: candlekeep\ndescription: source",
+        "body\n",
+        &[],
+    );
+    let mut options = opts(Agent::Claude, Agent::Codex, src.path(), dst.path());
+    sync(&options).unwrap();
+    assert!(dst.path().join("skills/claude-candlekeep").is_dir());
+
+    // The exact canonical name, not the description, establishes native
+    // identity. The unrelated native directory remains completely untouched.
+    make_skill(
+        native.path(),
+        "candlekeep",
+        "name: candlekeep\ndescription: native",
+        "native body\n",
+        &[],
+    );
+    options
+        .native_skill_roots
+        .push(native.path().join("skills"));
+    let report = sync(&options).unwrap();
+    assert_eq!(report.skipped_native_skill.len(), 1);
+    assert!(report.skipped_native_skill[0].contains("candlekeep"));
+    assert_eq!(report.pruned, vec!["claude-candlekeep"]);
+    assert_eq!(report.pruned_native_skill.len(), 1);
+    assert!(!dst.path().join("skills/claude-candlekeep").exists());
+    assert!(native.path().join("skills/candlekeep/SKILL.md").exists());
+}
+
+#[test]
+fn malformed_native_skill_does_not_suppress_source() {
+    let src = tempfile::tempdir().unwrap();
+    let dst = tempfile::tempdir().unwrap();
+    let native = tempfile::tempdir().unwrap();
+    make_skill(
+        src.path(),
+        "portable",
+        "name: portable\ndescription: source",
+        "body\n",
+        &[],
+    );
+    let bad = native.path().join("skills/portable");
+    fs::create_dir_all(&bad).unwrap();
+    fs::write(bad.join("SKILL.md"), "not frontmatter").unwrap();
+    let mut options = opts(Agent::Claude, Agent::Codex, src.path(), dst.path());
+    options
+        .native_skill_roots
+        .push(native.path().join("skills"));
+    let report = sync(&options).unwrap();
+    assert_eq!(report.created, vec!["claude-portable"]);
+    assert_eq!(report.skipped_native_skill.len(), 0);
+    assert_eq!(report.native_inventory_warnings.len(), 1);
+}
+
+#[test]
+fn exact_native_plugin_match_skips_and_prunes_generated_bundle() {
+    let src = tempfile::tempdir().unwrap();
+    let dst = tempfile::tempdir().unwrap();
+    let source_plugin = src.path().join("source-plugin");
+    fs::create_dir_all(source_plugin.join(".codex-plugin")).unwrap();
+    fs::write(
+        source_plugin.join(".codex-plugin/plugin.json"),
+        r#"{"name":"same-plugin","version":"1.0.0","skills":"./skills/"}"#,
+    )
+    .unwrap();
+    fs::write(
+        src.path().join("config.toml"),
+        format!(
+            "[plugins.source]\npath = \"{}\"\nenabled = true\n",
+            source_plugin.display()
+        ),
+    )
+    .unwrap();
+    let mut options = opts(Agent::Codex, Agent::Claude, src.path(), dst.path());
+    options.components = Components {
+        skills: false,
+        plugins: true,
+        user_hooks: false,
+        user_mcp: false,
+    };
+    sync(&options).unwrap();
+    let bundle = dst
+        .path()
+        .join("porter-marketplaces/agent-porter-from-codex/plugins/codex-source-source-plugin");
+    assert!(bundle.is_dir());
+
+    let native = dst.path().join("native-plugin");
+    fs::create_dir_all(native.join(".claude-plugin")).unwrap();
+    fs::write(
+        native.join(".claude-plugin/plugin.json"),
+        r#"{"name":"same-plugin"}"#,
+    )
+    .unwrap();
+    fs::write(
+        dst.path().join("installed_plugins.json"),
+        format!(
+            r#"{{"plugins":{{"native@local":[{{"installPath":"{}"}}]}}}}"#,
+            native.display()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        dst.path().join("settings.json"),
+        r#"{"enabledPlugins":{"native@local":true}}"#,
+    )
+    .unwrap();
+    let report = sync(&options).unwrap();
+    let component = &report.components[0];
+    assert_eq!(component.skipped_native_plugin.len(), 1);
+    assert_eq!(component.pruned_native_plugin.len(), 1);
+    assert!(!bundle.exists());
 }
 
 #[test]
@@ -970,5 +1092,49 @@ fn cli_warns_only_when_compacted_mirrors_are_written_and_respects_quiet() {
         String::from_utf8_lossy(&fourth.stderr).is_empty(),
         "--quiet emitted stderr: {}",
         String::from_utf8_lossy(&fourth.stderr)
+    );
+}
+
+#[test]
+fn cli_reports_native_skip_even_when_quiet() {
+    let src = tempfile::tempdir().unwrap();
+    let dst = tempfile::tempdir().unwrap();
+    let native = tempfile::tempdir().unwrap();
+    make_skill(
+        src.path(),
+        "same",
+        "name: same\ndescription: source",
+        "body\n",
+        &[],
+    );
+    make_skill(
+        native.path(),
+        "same",
+        "name: same\ndescription: native",
+        "body\n",
+        &[],
+    );
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_agent-porter"))
+        .args([
+            "sync",
+            "--source",
+            "claude",
+            "--target",
+            "codex",
+            "--source-dir",
+            src.path().to_str().unwrap(),
+            "--target-dir",
+            dst.path().to_str().unwrap(),
+            "--native-skill-root",
+            native.path().join("skills").to_str().unwrap(),
+            "--quiet",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("skipped skill same; native skill found at"),
+        "stderr: {stderr}"
     );
 }

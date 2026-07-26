@@ -112,7 +112,9 @@ artifacts for both CLIs. The Rust porter lives once at `porter/` and is vendored
 into each plugin by `scripts/sync-porter.sh`. See [`AGENTS.md`](AGENTS.md) for
 the full contributor guide, and the per-plugin `references/mechanism.md` for the
 porter internals. CI (`.github/workflows/ci.yml`) runs the marketplace gates
-plus the Rust gates (`fmt`, `clippy -D warnings`, `test`, `build`).
+plus the Rust gates (`fmt`, `clippy -D warnings`, `test`, `build`), and requires
+a lockstep marketplace/plugin/crate version bump whenever canonical `porter/`
+sources change.
 
 ## License
 

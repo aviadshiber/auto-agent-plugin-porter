@@ -121,6 +121,13 @@ The version lives in **one place**: the plugin's `version` in
 it, so the two-file version-sync problem does not exist. Never hand-edit a
 version in a generated `plugin.json` / `marketplace.json`.
 
+The marketplace, both porter plugins, and the `agent-porter` Rust crate are
+released in lockstep. Any PR that changes canonical `porter/` sources must
+advance all four versions: the three values in `registry/plugins.json` plus
+`package.version` in `porter/Cargo.toml`. CI compares the PR with its merge base
+and rejects a missing, partial, or non-increasing bump. Run the porter sync and
+manifest generator after editing the canonical versions.
+
 ```bash
 ./scripts/bump-version.sh <plugin-name> <patch|minor|major>   # bumps + regenerates
 ```
@@ -197,6 +204,7 @@ Then, from the repo root:
 ```bash
 python3 scripts/generate-manifests.py            # emit artefacts
 python3 scripts/generate-manifests.py --check     # exit 0 = no drift
+python3 scripts/check-porter-version-bump.py origin/main  # porter change ↔ release bump
 python3 scripts/validate-registry.py              # registry ↔ schema
 python3 -m pytest scripts/tests -q                # tooling unit tests
 ./scripts/validate.sh                             # quality checks + drift + pointer

@@ -1,6 +1,6 @@
 {
   "name": "claude-to-codex",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Run INSIDE OpenAI Codex CLI: mirror enabled Claude Code skills, installed plugins, global hooks, and MCP configuration into target-native Codex bundles with native review and visible compatibility reports. Requires the Rust toolchain.",
   "skills": "./skills/",
   "keywords": [

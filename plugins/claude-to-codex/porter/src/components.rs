@@ -11,9 +11,10 @@ use crate::hashing::hash_tree;
 use crate::sync::SyncOptions;
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Components {
@@ -75,6 +76,12 @@ pub struct ComponentReport {
     pub refreshed: Vec<String>,
     pub degraded: Vec<String>,
     pub skipped: Vec<String>,
+    /// Source plugins suppressed by an enabled target-native plugin with the
+    /// same manifest name. Entries include the native manifest path.
+    pub skipped_native_plugin: Vec<String>,
+    /// Porter bundles removed because their source plugin became native.
+    pub pruned_native_plugin: Vec<String>,
+    pub native_inventory_warnings: Vec<String>,
     pub failed: Vec<String>,
     pub errors: Vec<String>,
 }
@@ -156,21 +163,106 @@ fn installed_plugins(source: Agent, source_dir: &Path) -> Vec<(String, PathBuf)>
         .collect()
 }
 
-/// Codex stores user configuration in `config.toml`.  Accept both a compact
-/// `plugins.<name> = "/path"` form and table entries with `path`/`enabled`;
-/// unknown entries are ignored rather than guessed.
+/// Merge Codex's resolved inventory with its persisted config. The inventory
+/// adds runtime-managed marketplaces that have no user-config marketplace
+/// table; the config fallback keeps discovery working with older/unavailable
+/// Codex CLIs and direct local-path entries.
 fn codex_installed_plugins(source_dir: &Path) -> Vec<(String, PathBuf)> {
+    let mut installed: BTreeMap<String, PathBuf> = codex_installed_plugins_from_config(source_dir)
+        .into_iter()
+        .collect();
+    if let Some(inventory) = codex_plugin_inventory(source_dir) {
+        installed.extend(inventory);
+    }
+    installed.into_iter().collect()
+}
+
+fn codex_plugin_inventory(source_dir: &Path) -> Option<Vec<(String, PathBuf)>> {
+    let output = Command::new("codex")
+        .args(["plugin", "list", "--json"])
+        .env("CODEX_HOME", source_dir)
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| parse_codex_plugin_inventory(&output.stdout))
+        .flatten()
+}
+
+fn parse_codex_plugin_inventory(bytes: &[u8]) -> Option<Vec<(String, PathBuf)>> {
+    let inventory: Value = serde_json::from_slice(bytes).ok()?;
+    Some(
+        inventory
+            .get("installed")?
+            .as_array()?
+            .iter()
+            .filter_map(|plugin| {
+                let enabled = plugin.get("enabled").and_then(Value::as_bool) == Some(true);
+                let installed = plugin.get("installed").and_then(Value::as_bool) != Some(false);
+                let id = plugin.get("pluginId").and_then(Value::as_str)?;
+                let path = plugin.get("source")?.get("path").and_then(Value::as_str)?;
+                (enabled && installed).then(|| (id.to_string(), PathBuf::from(path)))
+            })
+            .collect(),
+    )
+}
+
+/// Parse the persisted Codex 0.145+ schema. Direct `path` entries remain
+/// supported for local fixtures and older installations.
+fn codex_installed_plugins_from_config(source_dir: &Path) -> Vec<(String, PathBuf)> {
     let Ok(text) = fs::read_to_string(source_dir.join("config.toml")) else {
         return Vec::new();
     };
+    let marketplaces = simple_toml_sections(&text, "marketplaces");
     simple_toml_sections(&text, "plugins")
         .into_iter()
         .filter_map(|(id, entry)| {
-            let path = entry.get("path").cloned();
             let enabled = entry.get("enabled").map(String::as_str) != Some("false");
-            (enabled && path.is_some()).then(|| (id, PathBuf::from(path.unwrap())))
+            if !enabled {
+                return None;
+            }
+            let path = entry.get("path").map(PathBuf::from).or_else(|| {
+                let (plugin, marketplace) = id.rsplit_once('@')?;
+                resolve_marketplace_plugin_path(source_dir, &marketplaces, marketplace, plugin)
+            });
+            path.map(|path| (id, path))
         })
         .collect()
+}
+
+fn resolve_marketplace_plugin_path(
+    config_dir: &Path,
+    marketplaces: &BTreeMap<String, BTreeMap<String, String>>,
+    marketplace: &str,
+    plugin: &str,
+) -> Option<PathBuf> {
+    let root = marketplaces
+        .get(marketplace)?
+        .get("source")
+        .or_else(|| marketplaces.get(marketplace)?.get("path"))?;
+    let root = root_path(config_dir, root);
+    let text = fs::read_to_string(root.join(".agents/plugins/marketplace.json")).ok()?;
+    let catalog: Value = serde_json::from_str(&text).ok()?;
+    let source = catalog
+        .get("plugins")?
+        .as_array()?
+        .iter()
+        .find(|entry| entry.get("name").and_then(Value::as_str) == Some(plugin))?
+        .get("source")?;
+    let path = source
+        .as_str()
+        .or_else(|| source.get("path").and_then(Value::as_str))?;
+    Some(root.join(path))
+}
+
+fn root_path(config_dir: &Path, raw: &str) -> PathBuf {
+    let path = PathBuf::from(raw);
+    if path.is_absolute() {
+        path
+    } else {
+        config_dir.join(path)
+    }
 }
 
 /// Intentionally tiny TOML reader for the two declarative Codex tables that
@@ -221,6 +313,8 @@ fn sync_plugins(opts: &SyncOptions, report: &mut ComponentReport) -> crate::Resu
     let bundles = root.join("plugins");
     let mut entries = Vec::new();
     let mut desired = HashSet::new();
+    let native = target_native_plugins(opts, report);
+    let mut suppressed = HashMap::new();
     for (id, path) in installed_plugins(opts.source, &opts.source_dir) {
         if is_porter_bundle(&path) {
             report
@@ -228,14 +322,32 @@ fn sync_plugins(opts: &SyncOptions, report: &mut ComponentReport) -> crate::Resu
                 .push(format!("plugin {id}: porter-generated source"));
             continue;
         }
-        if !path.is_dir() || !has_manifest(&path, opts.source) {
-            report
-                .skipped
-                .push(format!("plugin {id}: missing targetable manifest"));
-            continue;
-        }
         let (marketplace, plugin) = split_id(&id, &path);
         let name = bundle_name(opts.source, &marketplace, &plugin);
+        let out = bundles.join(&name);
+        let Some(manifest_name) = manifest_name(&path, opts.source) else {
+            report
+                .degraded
+                .push(format!("plugin {id}: missing or malformed source manifest"));
+            // An enabled source that still exists is degraded, not deleted.
+            // Retain its last valid generated bundle and catalog entry until
+            // the source becomes readable again or is actually removed.
+            if path.is_dir() {
+                desired.insert(name.clone());
+                if let Some(hash) = read_sidecar_hash(&out) {
+                    entries.push(catalog_entry(opts.target, &name, &hash));
+                }
+            }
+            continue;
+        };
+        if let Some(native_path) = native.get(&manifest_name) {
+            report.skipped_native_plugin.push(format!(
+                "{manifest_name}; native plugin found at {}",
+                native_path.display()
+            ));
+            suppressed.insert(name, native_path.clone());
+            continue;
+        }
         desired.insert(name.clone());
         report.discovered.push(name.clone());
         let hash = match hash_tree(&path) {
@@ -245,7 +357,6 @@ fn sync_plugins(opts: &SyncOptions, report: &mut ComponentReport) -> crate::Resu
                 continue;
             }
         };
-        let out = bundles.join(&name);
         let old = read_sidecar_hash(&out);
         if old.as_deref() == Some(&hash) {
             report.unchanged.push(name.clone());
@@ -268,8 +379,15 @@ fn sync_plugins(opts: &SyncOptions, report: &mut ComponentReport) -> crate::Resu
         }
         entries.push(catalog_entry(opts.target, &name, &hash));
     }
-    if opts.prune && !opts.dry_run {
-        if let Err(e) = prune_plugin_bundles(&bundles, opts.source, &desired, report) {
+    if opts.prune {
+        if let Err(e) = prune_plugin_bundles(
+            &bundles,
+            opts.source,
+            &desired,
+            &suppressed,
+            opts.dry_run,
+            report,
+        ) {
             report.errors.push(format!("plugin prune: {e}"));
         }
     }
@@ -296,6 +414,8 @@ fn prune_plugin_bundles(
     bundles: &Path,
     source: Agent,
     desired: &HashSet<String>,
+    suppressed: &HashMap<String, PathBuf>,
+    dry_run: bool,
     report: &mut ComponentReport,
 ) -> crate::Result<()> {
     let Ok(entries) = fs::read_dir(bundles) else {
@@ -316,33 +436,76 @@ fn prune_plugin_bundles(
             && sidecar.get("source_agent").and_then(Value::as_str) == Some(source.as_str())
             && sidecar.get("kind").is_none()
         {
-            fs::remove_dir_all(&path)?;
-            report.skipped.push(format!(
-                "pruned stale plugin {}",
-                entry.file_name().to_string_lossy()
-            ));
+            if !dry_run {
+                fs::remove_dir_all(&path)?;
+            }
+            let bundle = entry.file_name().to_string_lossy().to_string();
+            let action = if dry_run {
+                "would prune stale plugin"
+            } else {
+                "pruned stale plugin"
+            };
+            report.skipped.push(format!("{action} {bundle}"));
+            if let Some(native) = suppressed.get(&bundle) {
+                report.pruned_native_plugin.push(format!(
+                    "{bundle}; native plugin found at {}",
+                    native.display()
+                ));
+            }
         }
     }
     Ok(())
 }
 
 fn split_id(id: &str, path: &Path) -> (String, String) {
-    let mut it = id.split('@');
-    let first = it.next().unwrap_or("local");
-    let mut parts = first.split('/');
-    let a = parts.next().unwrap_or("local");
-    let b = parts
-        .next()
-        .or_else(|| path.file_name().and_then(|n| n.to_str()))
-        .unwrap_or("plugin");
-    (a.into(), b.into())
+    if let Some((plugin, marketplace)) = id.rsplit_once('@') {
+        return (marketplace.into(), plugin.into());
+    }
+    if let Some((marketplace, plugin)) = id.split_once('/') {
+        return (marketplace.into(), plugin.into());
+    }
+    (
+        id.into(),
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("plugin")
+            .into(),
+    )
 }
-fn has_manifest(path: &Path, source: Agent) -> bool {
-    path.join(match source {
+fn manifest_name(path: &Path, source: Agent) -> Option<String> {
+    let path = path.join(match source {
         Agent::Claude => ".claude-plugin/plugin.json",
         Agent::Codex => ".codex-plugin/plugin.json",
-    })
-    .is_file()
+    });
+    serde_json::from_str::<Value>(&fs::read_to_string(path).ok()?)
+        .ok()?
+        .get("name")?
+        .as_str()
+        .map(str::to_string)
+}
+
+/// Build the enabled target-native plugin inventory.  The existing state
+/// readers cover Claude's plugin state and Codex's config; porter bundles are
+/// outputs and must never cause suppression.
+fn target_native_plugins(
+    opts: &SyncOptions,
+    report: &mut ComponentReport,
+) -> HashMap<String, PathBuf> {
+    let mut out = HashMap::new();
+    for (id, path) in installed_plugins(opts.target, &opts.target_dir) {
+        if is_porter_bundle(&path) {
+            continue;
+        }
+        match manifest_name(&path, opts.target) {
+            Some(name) => {
+                out.entry(name).or_insert(path);
+            }
+            None => report
+                .native_inventory_warnings
+                .push(format!("native plugin {id}: missing or malformed manifest")),
+        }
+    }
+    out
 }
 fn read_sidecar_hash(out: &Path) -> Option<String> {
     serde_json::from_str::<Value>(&fs::read_to_string(out.join(".agent-porter.json")).ok()?)
@@ -911,6 +1074,10 @@ mod tests {
             bundle_name(Agent::Claude, "Acme/Test", "Hi there"),
             "claude-acme-test-hi-there"
         );
+        assert_eq!(
+            split_id("demo@store", Path::new("/plugins/demo")),
+            ("store".into(), "demo".into())
+        );
     }
 
     #[test]
@@ -954,5 +1121,105 @@ mod tests {
             installed_plugins(Agent::Claude, td.path()),
             vec![("demo@market".into(), install)]
         );
+    }
+
+    #[test]
+    fn codex_discovery_resolves_production_marketplace_schema() {
+        let td = tempfile::tempdir().unwrap();
+        let market = td.path().join("market");
+        let plugin = market.join("plugins/demo");
+        fs::create_dir_all(&plugin).unwrap();
+        fs::create_dir_all(market.join(".agents/plugins")).unwrap();
+        fs::write(
+            market.join(".agents/plugins/marketplace.json"),
+            r#"{"plugins":[{"name":"demo","source":{"source":"local","path":"./plugins/demo"}}]}"#,
+        )
+        .unwrap();
+        fs::write(
+            td.path().join("config.toml"),
+            format!(
+                "[marketplaces.store]\nsource_type = \"local\"\nsource = \"{}\"\n\
+                 [plugins.\"demo@store\"]\nenabled = true\n",
+                market.display()
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            codex_installed_plugins_from_config(td.path()),
+            vec![("demo@store".into(), plugin)]
+        );
+    }
+
+    #[test]
+    fn codex_resolved_inventory_covers_runtime_marketplaces() {
+        let inventory = br#"{
+            "installed": [
+                {
+                    "pluginId": "slack@openai-curated",
+                    "installed": true,
+                    "enabled": true,
+                    "source": {"source": "local", "path": "/runtime/plugins/slack"}
+                },
+                {
+                    "pluginId": "disabled@store",
+                    "installed": true,
+                    "enabled": false,
+                    "source": {"source": "local", "path": "/runtime/plugins/disabled"}
+                }
+            ]
+        }"#;
+        assert_eq!(
+            parse_codex_plugin_inventory(inventory).unwrap(),
+            vec![(
+                "slack@openai-curated".into(),
+                PathBuf::from("/runtime/plugins/slack")
+            )]
+        );
+    }
+
+    #[test]
+    fn codex_config_discovery_ignores_disabled_plugin() {
+        let td = tempfile::tempdir().unwrap();
+        fs::write(
+            td.path().join("config.toml"),
+            "[plugins.\"demo@store\"]\nenabled = false\npath = \"/plugins/demo\"\n",
+        )
+        .unwrap();
+        assert!(codex_installed_plugins_from_config(td.path()).is_empty());
+    }
+
+    #[test]
+    fn codex_config_discovery_ignores_missing_marketplace() {
+        let td = tempfile::tempdir().unwrap();
+        fs::write(
+            td.path().join("config.toml"),
+            "[plugins.\"demo@missing\"]\nenabled = true\n",
+        )
+        .unwrap();
+        assert!(codex_installed_plugins_from_config(td.path()).is_empty());
+    }
+
+    #[test]
+    fn codex_config_discovery_ignores_missing_or_malformed_catalog() {
+        let td = tempfile::tempdir().unwrap();
+        let market = td.path().join("market");
+        fs::write(
+            td.path().join("config.toml"),
+            format!(
+                "[marketplaces.store]\nsource = \"{}\"\n\
+                 [plugins.\"demo@store\"]\nenabled = true\n",
+                market.display()
+            ),
+        )
+        .unwrap();
+        assert!(codex_installed_plugins_from_config(td.path()).is_empty());
+
+        fs::create_dir_all(market.join(".agents/plugins")).unwrap();
+        fs::write(
+            market.join(".agents/plugins/marketplace.json"),
+            "{\"plugins\":",
+        )
+        .unwrap();
+        assert!(codex_installed_plugins_from_config(td.path()).is_empty());
     }
 }

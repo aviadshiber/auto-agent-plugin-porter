@@ -5,7 +5,7 @@ use crate::components::{self, ComponentReport, Components};
 use crate::frontmatter;
 use crate::hashing::{hash_rendered_mirror, translated_source_paths};
 use serde_yaml::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -33,6 +33,9 @@ pub struct SyncOptions {
     pub prune: bool,
     pub components: Components,
     pub plugin_refresh: bool,
+    /// Additional active target skill roots. These are intentionally supplied
+    /// by the caller/environment rather than inferred from a home directory.
+    pub native_skill_roots: Vec<PathBuf>,
 }
 
 /// What a sync run did, bucketed. Per-skill failures land in `errors` and do
@@ -46,6 +49,13 @@ pub struct SyncReport {
     pub skipped_source_is_mirror: Vec<String>,
     /// Target name exists but was not created by us → left untouched.
     pub skipped_target_conflict: Vec<String>,
+    /// Source skills suppressed because an active target-native skill has the
+    /// same canonical name. Each entry includes the discovered native path.
+    pub skipped_native_skill: Vec<String>,
+    /// Porter mirrors removed because their source is now native-suppressed.
+    pub pruned_native_skill: Vec<String>,
+    /// Invalid/unreadable inventory entries. They never suppress a source.
+    pub native_inventory_warnings: Vec<String>,
     pub pruned: Vec<String>,
     pub errors: Vec<String>,
     /// Present when Claude→Codex descriptions exceeded the porter's
@@ -72,16 +82,50 @@ impl SyncReport {
 
     /// One-line human summary for the session-start log.
     pub fn summary(&self, source: Agent, target: Agent) -> String {
+        let plugin_generated = self
+            .components
+            .iter()
+            .map(|component| component.generated.len())
+            .sum::<usize>();
+        let plugin_updated = self
+            .components
+            .iter()
+            .map(|component| component.refreshed.len())
+            .sum::<usize>();
+        let plugin_created = plugin_generated.saturating_sub(plugin_updated);
+        let plugin_unchanged = self
+            .components
+            .iter()
+            .map(|component| component.unchanged.len())
+            .sum::<usize>();
+        let plugin_pruned = self
+            .components
+            .iter()
+            .map(|component| component.pruned_native_plugin.len())
+            .sum::<usize>();
+        let plugin_skipped = self
+            .components
+            .iter()
+            .map(|component| component.skipped.len() + component.skipped_native_plugin.len())
+            .sum::<usize>();
+        let plugin_failed = self
+            .components
+            .iter()
+            .map(|component| component.failed.len())
+            .sum::<usize>();
         format!(
             "agent-porter {}→{}: {} created, {} updated, {} unchanged, {} pruned, {} skipped, {} errors",
             source.as_str(),
             target.as_str(),
-            self.created.len(),
-            self.updated.len(),
-            self.unchanged.len(),
-            self.pruned.len(),
-            self.skipped_source_is_mirror.len() + self.skipped_target_conflict.len(),
-            self.errors.len(),
+            self.created.len() + plugin_created,
+            self.updated.len() + plugin_updated,
+            self.unchanged.len() + plugin_unchanged,
+            self.pruned.len() + plugin_pruned,
+            self.skipped_source_is_mirror.len()
+                + self.skipped_target_conflict.len()
+                + self.skipped_native_skill.len()
+                + plugin_skipped,
+            self.errors.len() + plugin_failed,
         )
     }
 
@@ -105,6 +149,81 @@ impl SyncReport {
             )
         })
     }
+}
+
+/// Discover active native skills by their canonical frontmatter `name`.
+/// Porter mirrors are deliberately excluded: they are outputs, never native
+/// equivalence evidence. A malformed entry is a warning, not a match.
+fn native_skills(opts: &SyncOptions, report: &mut SyncReport) -> HashMap<String, PathBuf> {
+    let mut roots = vec![(opts.target_dir.join("skills"), false)];
+    roots.extend(
+        opts.native_skill_roots
+            .iter()
+            .cloned()
+            .map(|root| (root, true)),
+    );
+    let mut found = HashMap::new();
+    for (root, explicit) in roots {
+        let entries = match fs::read_dir(&root) {
+            Ok(entries) => entries,
+            Err(e) => {
+                if explicit {
+                    report.native_inventory_warnings.push(format!(
+                        "explicit native skill root {} is unavailable: {e}",
+                        root.display()
+                    ));
+                }
+                continue;
+            }
+        };
+        for entry in entries.flatten() {
+            let dir = entry.path();
+            let Some(dir_name) = dir_skill_name(&dir) else {
+                continue;
+            };
+            let skill = dir.join("SKILL.md");
+            let text = match fs::read_to_string(&skill) {
+                Ok(text) => text,
+                Err(e) => {
+                    report.native_inventory_warnings.push(format!(
+                        "native skill {} is unreadable: {e}",
+                        skill.display()
+                    ));
+                    continue;
+                }
+            };
+            let Some((fm_text, _)) = frontmatter::split(&text) else {
+                report.native_inventory_warnings.push(format!(
+                    "native skill {} has no usable frontmatter",
+                    skill.display()
+                ));
+                continue;
+            };
+            let fm = match frontmatter::parse_mapping(fm_text) {
+                Ok(fm) => fm,
+                Err(e) => {
+                    report.native_inventory_warnings.push(format!(
+                        "native skill {} is malformed: {e}",
+                        skill.display()
+                    ));
+                    continue;
+                }
+            };
+            if frontmatter::is_ported(&fm) {
+                continue;
+            }
+            match frontmatter::get_str(&fm, "name") {
+                Some(name) if name == dir_name => {
+                    found.entry(name).or_insert(dir);
+                }
+                _ => report.native_inventory_warnings.push(format!(
+                    "native skill {} has a name that does not match its directory",
+                    skill.display()
+                )),
+            }
+        }
+    }
+    found
 }
 
 struct ExistingMirror {
@@ -217,20 +336,17 @@ pub fn sync(opts: &SyncOptions) -> crate::Result<SyncReport> {
         .into());
     }
 
-    let mut entries: Vec<(PathBuf, String)> = fs::read_dir(&src_skills)?
+    let mut raw_entries: Vec<(PathBuf, String)> = fs::read_dir(&src_skills)?
         .filter_map(|e| e.ok())
         .filter_map(|entry| {
             let path = entry.path();
             dir_skill_name(&path).map(|name| (path, name))
         })
         .collect();
-    entries.sort_by(|left, right| left.0.cmp(&right.0));
-    let present_destinations: HashSet<PathBuf> = entries
-        .iter()
-        .map(|(_, name)| dst_skills.join(format!("{}{}", opts.source.prefix(), name)))
-        .collect();
-    let (mut sources, retained_chars) =
-        load_source_skills(opts, &entries, &dst_skills, &mut report);
+    raw_entries.sort_by(|left, right| left.0.cmp(&right.0));
+    let native = native_skills(opts, &mut report);
+    let (mut sources, retained_chars, present_destinations, native_suppressed_sources) =
+        load_source_skills(opts, &raw_entries, &dst_skills, &native, &mut report);
     report.description_compaction =
         apply_codex_description_budget(opts, &mut sources, retained_chars);
 
@@ -246,8 +362,8 @@ pub fn sync(opts: &SyncOptions) -> crate::Result<SyncReport> {
         if let Err(e) = prune(
             opts,
             &dst_skills,
-            &src_skills,
             &present_destinations,
+            &native_suppressed_sources,
             &mut report,
         ) {
             report.errors.push(format!("prune: {e}"));
@@ -260,14 +376,26 @@ pub fn sync(opts: &SyncOptions) -> crate::Result<SyncReport> {
 /// reported without aborting the session; if a porter-owned mirror already
 /// exists, its current description is reserved in the pressure budget because
 /// prune intentionally retains it while the source SKILL.md still exists.
+///
+/// Native suppression is keyed twice on purpose: canonical frontmatter name
+/// decides equivalence, while the source directory name is retained for
+/// matching the existing mirror marker during prune.
 fn load_source_skills(
     opts: &SyncOptions,
     entries: &[(PathBuf, String)],
     dst_skills: &Path,
+    native: &HashMap<String, PathBuf>,
     report: &mut SyncReport,
-) -> (Vec<SourceSkill>, usize) {
+) -> (
+    Vec<SourceSkill>,
+    usize,
+    HashSet<PathBuf>,
+    HashMap<String, PathBuf>,
+) {
     let mut sources = Vec::new();
     let mut retained_chars = 0usize;
+    let mut present_destinations = HashSet::new();
+    let mut native_suppressed_sources = HashMap::new();
     for (src_skill, name) in entries {
         let mirror_name = format!("{}{}", opts.source.prefix(), name);
         let destination_path = dst_skills.join(&mirror_name);
@@ -277,6 +405,7 @@ fn load_source_skills(
             Ok(text) => text.replace("\r\n", "\n"),
             Err(e) => {
                 report.errors.push(format!("{name}: {e}"));
+                present_destinations.insert(destination_path);
                 retained_chars += existing
                     .as_ref()
                     .map_or(0, |mirror| mirror.description_chars);
@@ -287,6 +416,7 @@ fn load_source_skills(
             report
                 .errors
                 .push(format!("{name}: SKILL.md has no usable frontmatter"));
+            present_destinations.insert(destination_path);
             retained_chars += existing
                 .as_ref()
                 .map_or(0, |mirror| mirror.description_chars);
@@ -296,12 +426,30 @@ fn load_source_skills(
             Ok(frontmatter) => frontmatter,
             Err(e) => {
                 report.errors.push(format!("{name}: {e}"));
+                present_destinations.insert(destination_path);
                 retained_chars += existing
                     .as_ref()
                     .map_or(0, |mirror| mirror.description_chars);
                 continue;
             }
         };
+
+        if let Some((canonical, native_path)) =
+            frontmatter::get_str(&src_fm, "name").and_then(|canonical| {
+                native
+                    .get(&canonical)
+                    .map(|native_path| (canonical, native_path))
+            })
+        {
+            report.skipped_native_skill.push(format!(
+                "{canonical}; native skill found at {}",
+                native_path.display()
+            ));
+            native_suppressed_sources.insert(name.clone(), native_path.clone());
+            continue;
+        }
+
+        present_destinations.insert(destination_path.clone());
 
         if frontmatter::is_ported(&src_fm) {
             report.skipped_source_is_mirror.push(name.clone());
@@ -335,7 +483,12 @@ fn load_source_skills(
             description_compacted: false,
         });
     }
-    (sources, retained_chars)
+    (
+        sources,
+        retained_chars,
+        present_destinations,
+        native_suppressed_sources,
+    )
 }
 
 fn apply_codex_description_budget(
@@ -769,8 +922,8 @@ fn copy_tree_except_paths(
 fn prune(
     opts: &SyncOptions,
     dst_skills: &Path,
-    src_skills: &Path,
     present_destinations: &HashSet<PathBuf>,
+    native_suppressed_sources: &HashMap<String, PathBuf>,
     report: &mut SyncReport,
 ) -> crate::Result<()> {
     if !dst_skills.is_dir() {
@@ -810,8 +963,14 @@ fn prune(
         {
             continue;
         }
-        let source_still_present = src_skills.join(&mk.source_name).join("SKILL.md").is_file();
-        if !source_still_present {
+        let native_match = native_suppressed_sources.get(&mk.source_name);
+        let source_still_present = opts
+            .source_dir
+            .join("skills")
+            .join(&mk.source_name)
+            .join("SKILL.md")
+            .is_file();
+        if !source_still_present || native_match.is_some() {
             let display = dir
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
@@ -820,6 +979,15 @@ fn prune(
                 fs::remove_dir_all(&dir)?;
             }
             report.pruned.push(display);
+            if let Some(path) = native_match {
+                report.pruned_native_skill.push(format!(
+                    "{}; native skill found at {}",
+                    dir.file_name()
+                        .map(|name| name.to_string_lossy())
+                        .unwrap_or_default(),
+                    path.display()
+                ));
+            }
         }
     }
     Ok(())

@@ -79,6 +79,7 @@ fn cmd_sync(args: &[String]) -> agent_porter::Result<ExitCode> {
             None => Components::all(),
         },
         plugin_refresh: !has_flag(args, "no-plugin-refresh"),
+        native_skill_roots: native_skill_roots(args),
     };
 
     let report = sync::sync(&opts)?;
@@ -91,6 +92,42 @@ fn cmd_sync(args: &[String]) -> agent_porter::Result<ExitCode> {
     }
     for e in &report.errors {
         eprintln!("agent-porter: warning: {e}");
+    }
+    for warning in &report.native_inventory_warnings {
+        eprintln!("agent-porter: warning: {warning}");
+    }
+    for skipped in &report.skipped_native_skill {
+        eprintln!("agent-porter: warning: skipped skill {skipped}");
+    }
+    for pruned in &report.pruned_native_skill {
+        let action = if opts.dry_run {
+            "would prune generated skill"
+        } else {
+            "pruned generated skill"
+        };
+        eprintln!("agent-porter: warning: {action} {pruned}");
+    }
+    for component in &report.components {
+        for degraded in &component.degraded {
+            eprintln!("agent-porter: warning: degraded {degraded}");
+        }
+        for failed in &component.failed {
+            eprintln!("agent-porter: warning: {failed}");
+        }
+        for warning in &component.native_inventory_warnings {
+            eprintln!("agent-porter: warning: {warning}");
+        }
+        for skipped in &component.skipped_native_plugin {
+            eprintln!("agent-porter: warning: skipped plugin {skipped}");
+        }
+        for pruned in &component.pruned_native_plugin {
+            let action = if opts.dry_run {
+                "would prune generated plugin"
+            } else {
+                "pruned generated plugin"
+            };
+            eprintln!("agent-porter: warning: {action} {pruned}");
+        }
     }
     // Session-start resilience: never fail the session on per-skill errors.
     Ok(ExitCode::SUCCESS)
@@ -165,9 +202,29 @@ fn print_help() {
          \x20 --no-prune         keep mirrors whose source skill was deleted\n\
          \x20 --components LIST  comma-separated: skills,plugins,user-hooks,user-mcp\n\
          \x20 --no-plugin-refresh  catalogue generated plugins without refresh requests\n\
+         \x20 --native-skill-root DIR  active target-native skill root (repeatable)\n\
+         \x20 AGENT_PORTER_NATIVE_SKILL_ROOTS  platform-separated native skill roots\n\
          \x20 --quiet            suppress the summary line",
         agent_porter::PORTER_VERSION
     );
+}
+
+fn native_skill_roots(args: &[String]) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        if arg == "--native-skill-root" {
+            if let Some(path) = it.next() {
+                roots.push(PathBuf::from(path));
+            }
+        } else if let Some(path) = arg.strip_prefix("--native-skill-root=") {
+            roots.push(PathBuf::from(path));
+        }
+    }
+    if let Some(paths) = std::env::var_os("AGENT_PORTER_NATIVE_SKILL_ROOTS") {
+        roots.extend(std::env::split_paths(&paths));
+    }
+    roots
 }
 
 // ── tiny arg helpers (no external CLI dep → faster first build) ──

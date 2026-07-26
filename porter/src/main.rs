@@ -100,9 +100,20 @@ fn cmd_sync(args: &[String]) -> agent_porter::Result<ExitCode> {
         eprintln!("agent-porter: warning: skipped skill {skipped}");
     }
     for pruned in &report.pruned_native_skill {
-        eprintln!("agent-porter: warning: pruned generated skill {pruned}");
+        let action = if opts.dry_run {
+            "would prune generated skill"
+        } else {
+            "pruned generated skill"
+        };
+        eprintln!("agent-porter: warning: {action} {pruned}");
     }
     for component in &report.components {
+        for degraded in &component.degraded {
+            eprintln!("agent-porter: warning: degraded {degraded}");
+        }
+        for failed in &component.failed {
+            eprintln!("agent-porter: warning: {failed}");
+        }
         for warning in &component.native_inventory_warnings {
             eprintln!("agent-porter: warning: {warning}");
         }
@@ -110,7 +121,12 @@ fn cmd_sync(args: &[String]) -> agent_porter::Result<ExitCode> {
             eprintln!("agent-porter: warning: skipped plugin {skipped}");
         }
         for pruned in &component.pruned_native_plugin {
-            eprintln!("agent-porter: warning: pruned generated plugin {pruned}");
+            let action = if opts.dry_run {
+                "would prune generated plugin"
+            } else {
+                "pruned generated plugin"
+            };
+            eprintln!("agent-porter: warning: {action} {pruned}");
         }
     }
     // Session-start resilience: never fail the session on per-skill errors.

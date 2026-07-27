@@ -1,5 +1,5 @@
 {
   "name": "codex-to-claude",
   "description": "Run INSIDE Claude Code: mirror OpenAI Codex CLI skills and compile enabled plugin skills, global hooks, and MCP configuration into target-native Claude bundles with visible compatibility reports. Requires the Rust toolchain.",
-  "version": "0.5.0"
+  "version": "0.5.1"
 }

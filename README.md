@@ -80,13 +80,18 @@ Claude plugin agents have no Codex plugin-manifest equivalent. For a generated
 Codex plugin they are therefore reported as pending until that plugin is
 installed and enabled through Codex's native flow. The next sync creates owned
 sidecars under `$CODEX_HOME/agents/` named
-`claude-<marketplace>-<plugin>-<agent>.toml`. Read-only restrictions and common
-reasoning effort values are lowered; Claude model IDs are omitted to inherit the
-Codex default, and unsupported tool restrictions remain explicit advisory
-instructions. Sidecars are hash-gated, atomic, non-clobbering, and pruned when
-their source plugin is removed or disabled. Activation requires the exact
-generated marketplace path; sidecar updates and pruning require matching
-ownership-registry provenance, not a forgeable file comment alone.
+`claude-<marketplace>-<plugin>-<agent>.toml`. Common reasoning effort values
+are lowered and Claude model IDs are omitted to inherit the Codex default.
+Tool policy uses enforceable Codex equivalents where available: read-only
+sandboxing, disabled web search, disabled recursive subagents, and
+agent-scoped MCP `enabled_tools` allowlists when the source plugin bundles a
+safe, self-contained server definition. Codex has no generic per-agent
+allowlist for its remaining built-in tool names, so only those distinctions
+remain explicit advisory instructions. Sidecars are hash-gated, atomic,
+non-clobbering, and pruned when their source plugin is removed or disabled.
+Activation requires the exact generated marketplace path; sidecar updates and
+pruning require matching ownership-registry provenance, not a forgeable file
+comment alone.
 
 The sync is safe by construction:
 

@@ -74,11 +74,15 @@ Claude plugin agents are initially **pending**. Install and enable the generated
 Codex plugin using the command printed by the porter; only then does a later
 sync create owned TOML sidecars under `$CODEX_HOME/agents/`. The sidecars use
 stable `claude-<marketplace>-<plugin>-<agent>` names, inherit Codex's model,
-translate common reasoning effort and clearly read-only restrictions, and keep
-other tool limits as explicit advisory instructions. Disabling or removing the
-source/generated plugin prunes the sidecars. Activation requires the exact
-generated marketplace path, and updates/pruning require matching sidecar
-registry provenance; a marker comment alone never establishes ownership.
+translate common reasoning effort, and enforce the available Codex tool-policy
+equivalents: read-only sandboxing, web-search and recursive-subagent disabling,
+plus MCP `enabled_tools` allowlists when the source plugin bundles a safe server
+definition. Remaining built-in tool distinctions stay explicit advisory
+instructions because Codex has no generic per-agent built-in allowlist.
+Disabling or removing the source/generated plugin prunes the sidecars.
+Activation requires the exact generated marketplace path, and updates/pruning
+require matching sidecar registry provenance; a marker comment alone never
+establishes ownership.
 
 The sync is one-way (Claude → Codex), **hash-gated** (only effective generated
 changes are rewritten), **loop-safe** (mirrors carry a

@@ -12,7 +12,7 @@ use serde::Serialize;
 use serde_json::{json, Map as JsonMap, Value as JsonValue};
 use serde_yaml::{Mapping, Value as YamlValue};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -62,7 +62,17 @@ pub struct AgentComponent {
     pub provenance: BTreeMap<String, JsonValue>,
     pub reasoning_effort: Option<String>,
     pub read_only: bool,
+    pub disable_web_search: bool,
+    pub disable_subagents: bool,
+    pub mcp_tool_policies: Vec<AgentMcpToolPolicy>,
     pub advisory_tools: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct AgentMcpToolPolicy {
+    pub server: String,
+    pub enabled_tools: Vec<String>,
+    pub server_config: BTreeMap<String, JsonValue>,
 }
 
 #[derive(Clone, Debug)]
@@ -154,6 +164,8 @@ pub fn discover(
     } else {
         Vec::new()
     };
+    let bundled_mcp_servers =
+        discover_bundled_mcp_servers(&plugin_root, manifest, &manifest_name, &mut diagnostics)?;
 
     let mut skills = Vec::new();
     let mut seen_skills = HashSet::new();
@@ -185,6 +197,7 @@ pub fn discover(
                 &plugin_root,
                 &file,
                 manifest_rel,
+                &bundled_mcp_servers,
                 &mut diagnostics,
             )?);
         }
@@ -198,6 +211,86 @@ pub fn discover(
         diagnostics,
         missing_declared_components,
     })
+}
+
+fn discover_bundled_mcp_servers(
+    plugin_root: &Path,
+    manifest: &JsonValue,
+    component: &str,
+    diagnostics: &mut Vec<CompatibilityDiagnostic>,
+) -> crate::Result<BTreeMap<String, JsonValue>> {
+    let mut servers = BTreeMap::new();
+    for filename in [".mcp.json", "mcp.json"] {
+        let path = plugin_root.join(filename);
+        if !path.is_file() {
+            continue;
+        }
+        match read_mcp_server_map(&path) {
+            Ok(found) => servers.extend(found),
+            Err(error) => diagnostics.push(diag(
+                component,
+                filename,
+                CompatibilityClass::Unsupported,
+                &format!("bundled MCP configuration is malformed and was not mapped: {error}"),
+            )),
+        }
+        break;
+    }
+    if let Some(value) = manifest
+        .get("mcpServers")
+        .or_else(|| manifest.get("mcp_servers"))
+    {
+        match value {
+            JsonValue::Object(values) => {
+                servers.extend(
+                    values
+                        .iter()
+                        .map(|(name, config)| (name.clone(), config.clone())),
+                );
+            }
+            JsonValue::String(relative) => match contained_component_path(plugin_root, relative) {
+                Ok(path) => match read_mcp_server_map(&path) {
+                    Ok(found) => servers.extend(found),
+                    Err(error) => diagnostics.push(diag(
+                        component,
+                        "mcpServers",
+                        CompatibilityClass::Unsupported,
+                        &format!(
+                            "manifest-declared MCP configuration is malformed and was not mapped: {error}"
+                        ),
+                    )),
+                },
+                Err(error) => diagnostics.push(diag(
+                    component,
+                    "mcpServers",
+                    CompatibilityClass::Unsupported,
+                    &format!("manifest-declared MCP path was rejected: {error}"),
+                )),
+            },
+            _ => diagnostics.push(diag(
+                component,
+                "mcpServers",
+                CompatibilityClass::Unsupported,
+                "manifest MCP configuration must be an object or a contained JSON path",
+            )),
+        }
+    }
+    Ok(servers)
+}
+
+fn read_mcp_server_map(path: &Path) -> crate::Result<BTreeMap<String, JsonValue>> {
+    let text = fs::read_to_string(path)?;
+    let value: JsonValue = serde_json::from_str(&text)?;
+    let values = value
+        .get("mcpServers")
+        .or_else(|| value.get("mcp_servers"))
+        .unwrap_or(&value)
+        .as_object()
+        .ok_or_else(|| format!("{} must contain an MCP server object", path.display()))?;
+    Ok(values
+        .iter()
+        .map(|(name, config)| (name.clone(), config.clone()))
+        .collect())
 }
 
 fn component_roots(
@@ -399,6 +492,9 @@ fn parse_skill(
         portable.insert(YamlValue::String("metadata".into()), metadata);
     }
     if source_agent == Agent::Codex {
+        preserve_codex_openai_metadata(dir, &name, &mut provenance, diagnostics)?;
+    }
+    if source_agent == Agent::Codex {
         if let Some(value) = input.get("allowed-tools") {
             portable.insert(YamlValue::String("allowed-tools".into()), value.clone());
         }
@@ -439,7 +535,11 @@ fn parse_skill(
                 &name,
                 key,
                 class,
-                "retained in provenance; the target has no equivalent plugin-skill field",
+                if source_agent == Agent::Codex && key == "allowed-tools" {
+                    "preserved Codex allowed-tools in Claude skill frontmatter"
+                } else {
+                    "retained in provenance; the target has no equivalent plugin-skill field"
+                },
             ));
         } else {
             diagnostics.push(diag(
@@ -613,6 +713,38 @@ fn sanitized_metadata(
     )
 }
 
+fn preserve_codex_openai_metadata(
+    dir: &Path,
+    component: &str,
+    provenance: &mut BTreeMap<String, JsonValue>,
+    diagnostics: &mut Vec<CompatibilityDiagnostic>,
+) -> crate::Result<()> {
+    let path = dir.join("agents/openai.yaml");
+    if !path.is_file() {
+        return Ok(());
+    }
+    let text = fs::read_to_string(path)?;
+    let value: YamlValue = serde_yaml::from_str(&text)?;
+    for key in ["interface", "dependencies"] {
+        let Some(field) = value.get(key) else {
+            continue;
+        };
+        let provenance_key = format!("agents/openai.yaml.{key}");
+        if let Some(value) =
+            sanitized_provenance_value(component, &provenance_key, field, diagnostics)
+        {
+            provenance.insert(provenance_key.clone(), value);
+            diagnostics.push(diag(
+                component,
+                &provenance_key,
+                CompatibilityClass::PreservedOnly,
+                "Codex skill metadata has no behavioral Claude equivalent and was retained in provenance",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn skill_implicit_allowed(source: Agent, input: &Mapping, dir: &Path) -> crate::Result<bool> {
     if frontmatter::get_bool(input, "disable-model-invocation") == Some(true) {
         return Ok(false);
@@ -640,6 +772,7 @@ fn parse_agent(
     plugin_root: &Path,
     file: &Path,
     manifest_path: &str,
+    bundled_mcp_servers: &BTreeMap<String, JsonValue>,
     diagnostics: &mut Vec<CompatibilityDiagnostic>,
 ) -> crate::Result<AgentComponent> {
     let text = fs::read_to_string(file)?;
@@ -655,14 +788,28 @@ fn parse_agent(
         .ok_or_else(|| format!("{} has no usable name", file.display()))?;
     let description = frontmatter::get_str(&input, "description")
         .ok_or_else(|| format!("{} is missing `description`", file.display()))?;
+    let has_tool_policy = input.get("tools").is_some();
     let tools = agent_tools(input.get("tools"));
-    let read_only = !tools.is_empty()
-        && tools.iter().all(|tool| {
-            matches!(
-                tool.as_str(),
-                "Read" | "Grep" | "Glob" | "WebFetch" | "WebSearch"
-            )
-        });
+    let read_only = has_tool_policy
+        && tools
+            .iter()
+            .filter(|tool| !tool.starts_with("mcp__"))
+            .all(|tool| {
+                matches!(
+                    tool.as_str(),
+                    "Read" | "Grep" | "Glob" | "LSP" | "WebFetch" | "WebSearch"
+                )
+            });
+    let disable_web_search = has_tool_policy
+        && !tools
+            .iter()
+            .any(|tool| matches!(tool.as_str(), "WebFetch" | "WebSearch"));
+    let disable_subagents = has_tool_policy
+        && !tools
+            .iter()
+            .any(|tool| matches!(tool.as_str(), "Agent" | "Task"));
+    let (mcp_tool_policies, unresolved_mcp_tools) =
+        agent_mcp_tool_policies(&tools, bundled_mcp_servers);
     let reasoning_effort = ["low", "medium", "high"]
         .iter()
         .find(|value| {
@@ -689,26 +836,54 @@ fn parse_agent(
                 CompatibilityClass::Translated,
                 "mapped to Codex model_reasoning_effort",
             )),
-            "tools" if read_only => {
-                diagnostics.push(diag(
-                    &name,
-                    key,
-                    CompatibilityClass::Translated,
-                    "mapped the filesystem restriction to sandbox_mode = read-only",
-                ));
+            "tools" => {
+                if read_only {
+                    diagnostics.push(diag(
+                        &name,
+                        "tools.filesystem",
+                        CompatibilityClass::Translated,
+                        "mapped the read-only built-in tool set to sandbox_mode = read-only",
+                    ));
+                }
+                if disable_web_search {
+                    diagnostics.push(diag(
+                        &name,
+                        "tools.web",
+                        CompatibilityClass::Translated,
+                        "disabled Codex web search because the explicit Claude allowlist omits web tools",
+                    ));
+                }
+                if disable_subagents {
+                    diagnostics.push(diag(
+                        &name,
+                        "tools.agents",
+                        CompatibilityClass::Translated,
+                        "disabled Codex subagent tools because the explicit Claude allowlist omits Agent and Task",
+                    ));
+                }
+                if !mcp_tool_policies.is_empty() {
+                    diagnostics.push(diag(
+                        &name,
+                        "tools.mcp",
+                        CompatibilityClass::Translated,
+                        "mapped bundled MCP tool restrictions to agent-scoped Codex enabled_tools allowlists",
+                    ));
+                }
+                if !unresolved_mcp_tools.is_empty() {
+                    diagnostics.push(diag(
+                        &name,
+                        "tools.mcp",
+                        CompatibilityClass::PreservedOnly,
+                        "MCP tool restrictions without a safe bundled server definition were retained as advisory instructions",
+                    ));
+                }
                 diagnostics.push(diag(
                     &name,
                     key,
                     CompatibilityClass::PreservedOnly,
-                    "Codex has no exact per-agent tool allowlist; retained as advisory instructions",
+                    "Codex has no generic per-agent allowlist for built-in tool names; unrepresentable distinctions were retained as advisory instructions",
                 ));
             }
-            "tools" => diagnostics.push(diag(
-                &name,
-                key,
-                CompatibilityClass::PreservedOnly,
-                "Codex has no per-agent tool allowlist; retained as advisory instructions",
-            )),
             "model" => diagnostics.push(diag(
                 &name,
                 key,
@@ -735,6 +910,9 @@ fn parse_agent(
         provenance,
         reasoning_effort,
         read_only,
+        disable_web_search,
+        disable_subagents,
+        mcp_tool_policies,
         advisory_tools: tools,
     })
 }
@@ -754,6 +932,333 @@ fn agent_tools(value: Option<&YamlValue>) -> Vec<String> {
             .collect(),
         _ => Vec::new(),
     }
+}
+
+fn agent_mcp_tool_policies(
+    tools: &[String],
+    bundled_mcp_servers: &BTreeMap<String, JsonValue>,
+) -> (Vec<AgentMcpToolPolicy>, Vec<String>) {
+    let mut requested: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for tool in tools {
+        let Some(rest) = tool.strip_prefix("mcp__") else {
+            continue;
+        };
+        let Some((server, tool_name)) = rest.split_once("__") else {
+            continue;
+        };
+        if !server.is_empty() && !tool_name.is_empty() {
+            requested
+                .entry(server.to_string())
+                .or_default()
+                .insert(tool_name.to_string());
+        }
+    }
+    let mut policies = Vec::new();
+    let mut unresolved = Vec::new();
+    for (server, enabled_tools) in requested {
+        let Some(config) = bundled_mcp_servers.get(&server) else {
+            unresolved.extend(
+                enabled_tools
+                    .iter()
+                    .map(|tool| format!("mcp__{server}__{tool}")),
+            );
+            continue;
+        };
+        match normalize_mcp_server_config(config) {
+            Ok(server_config) => policies.push(AgentMcpToolPolicy {
+                server,
+                enabled_tools: enabled_tools.into_iter().collect(),
+                server_config,
+            }),
+            Err(_) => unresolved.extend(
+                enabled_tools
+                    .iter()
+                    .map(|tool| format!("mcp__{server}__{tool}")),
+            ),
+        }
+    }
+    (policies, unresolved)
+}
+
+fn normalize_mcp_server_config(value: &JsonValue) -> Result<BTreeMap<String, JsonValue>, String> {
+    let config = value
+        .as_object()
+        .ok_or_else(|| "MCP server definition must be an object".to_string())?;
+    let supported = [
+        "type",
+        "command",
+        "args",
+        "env",
+        "cwd",
+        "url",
+        "headers",
+        "http_headers",
+        "env_http_headers",
+        "bearer_token_env_var",
+        "bearerTokenEnvVar",
+        "enabled",
+        "required",
+        "startup_timeout_sec",
+        "startup_timeout_ms",
+        "tool_timeout_sec",
+    ];
+    if let Some(key) = config.keys().find(|key| !supported.contains(&key.as_str())) {
+        return Err(format!(
+            "unsupported MCP server field {key}; exact behavior cannot be preserved"
+        ));
+    }
+    let transport =
+        config
+            .get("type")
+            .and_then(JsonValue::as_str)
+            .unwrap_or(if config.contains_key("url") {
+                "http"
+            } else {
+                "stdio"
+            });
+    let mut output = BTreeMap::new();
+    match transport {
+        "stdio" => {
+            let command = config
+                .get("command")
+                .and_then(JsonValue::as_str)
+                .ok_or_else(|| "stdio MCP server is missing command".to_string())?;
+            if text_has_literal_secret("command", command) {
+                return Err("MCP command may contain a literal credential".into());
+            }
+            if standalone_agent_path_reference(command) {
+                return Err(
+                    "plugin-root MCP command cannot be resolved from a standalone agent".into(),
+                );
+            }
+            output.insert("command".into(), json!(command));
+            if let Some(args) = config.get("args") {
+                let args = string_array(args, "args")?;
+                if args
+                    .iter()
+                    .any(|argument| text_has_literal_secret("args", argument))
+                {
+                    return Err("MCP arguments may contain a literal credential".into());
+                }
+                if args
+                    .iter()
+                    .any(|argument| standalone_agent_path_reference(argument))
+                {
+                    return Err(
+                        "plugin-root MCP argument cannot be resolved from a standalone agent"
+                            .into(),
+                    );
+                }
+                output.insert("args".into(), json!(args));
+            }
+            if let Some(cwd) = config.get("cwd") {
+                let cwd = cwd
+                    .as_str()
+                    .ok_or_else(|| "MCP cwd must be a string".to_string())?;
+                if standalone_agent_path_reference(cwd) {
+                    return Err(
+                        "plugin-root MCP cwd cannot be resolved from a standalone agent".into(),
+                    );
+                }
+                output.insert("cwd".into(), json!(cwd));
+            }
+            if let Some(env) = config.get("env") {
+                normalize_mcp_env(env, &mut output)?;
+            }
+        }
+        "http" | "streamable-http" | "streamable_http" => {
+            let url = config
+                .get("url")
+                .and_then(JsonValue::as_str)
+                .ok_or_else(|| "HTTP MCP server is missing url".to_string())?;
+            if url_has_literal_credentials(url) {
+                return Err("MCP URL may contain a literal credential".into());
+            }
+            output.insert("url".into(), json!(url));
+            if let Some(headers) = config.get("headers").or_else(|| config.get("http_headers")) {
+                normalize_mcp_headers(headers, &mut output)?;
+            }
+            if let Some(headers) = config.get("env_http_headers") {
+                let headers = string_map(headers, "env_http_headers")?;
+                output.insert("env_http_headers".into(), json!(headers));
+            }
+            if let Some(variable) = config
+                .get("bearer_token_env_var")
+                .or_else(|| config.get("bearerTokenEnvVar"))
+            {
+                let variable = variable
+                    .as_str()
+                    .filter(|value| valid_env_name(value))
+                    .ok_or_else(|| "bearer token env var is invalid".to_string())?;
+                output.insert("bearer_token_env_var".into(), json!(variable));
+            }
+        }
+        other => return Err(format!("unsupported MCP transport {other}")),
+    }
+    for key in [
+        "enabled",
+        "required",
+        "startup_timeout_sec",
+        "startup_timeout_ms",
+        "tool_timeout_sec",
+    ] {
+        if let Some(value) = config.get(key) {
+            if !value.is_boolean() && !value.is_number() {
+                return Err(format!("MCP {key} must be boolean or numeric"));
+            }
+            output.insert(key.into(), value.clone());
+        }
+    }
+    Ok(output)
+}
+
+fn normalize_mcp_env(
+    value: &JsonValue,
+    output: &mut BTreeMap<String, JsonValue>,
+) -> Result<(), String> {
+    let values = string_map(value, "env")?;
+    let mut literal = BTreeMap::new();
+    let mut forwarded = BTreeSet::new();
+    for (key, value) in values {
+        if let Some(variable) = environment_reference(&value) {
+            if variable != key {
+                return Err(format!(
+                    "MCP env remapping {key} from {variable} has no exact Codex equivalent"
+                ));
+            }
+            forwarded.insert(variable);
+        } else {
+            if text_has_literal_secret(&key, &value) {
+                return Err(format!("MCP env {key} may contain a literal credential"));
+            }
+            literal.insert(key, value);
+        }
+    }
+    if !literal.is_empty() {
+        output.insert("env".into(), json!(literal));
+    }
+    if !forwarded.is_empty() {
+        output.insert("env_vars".into(), json!(forwarded));
+    }
+    Ok(())
+}
+
+fn normalize_mcp_headers(
+    value: &JsonValue,
+    output: &mut BTreeMap<String, JsonValue>,
+) -> Result<(), String> {
+    let values = string_map(value, "headers")?;
+    let mut literal = BTreeMap::new();
+    let mut forwarded = BTreeMap::new();
+    for (header, value) in values {
+        if let Some(variable) = environment_reference(&value) {
+            forwarded.insert(header, variable);
+        } else if header.eq_ignore_ascii_case("authorization") {
+            if let Some(reference) = value
+                .strip_prefix("Bearer ")
+                .and_then(environment_reference)
+            {
+                output.insert("bearer_token_env_var".into(), json!(reference));
+            } else {
+                return Err("literal Authorization header was rejected".into());
+            }
+        } else {
+            if text_has_literal_secret(&header, &value) {
+                return Err(format!(
+                    "MCP header {header} may contain a literal credential"
+                ));
+            }
+            literal.insert(header, value);
+        }
+    }
+    if !literal.is_empty() {
+        output.insert("http_headers".into(), json!(literal));
+    }
+    if !forwarded.is_empty() {
+        output.insert("env_http_headers".into(), json!(forwarded));
+    }
+    Ok(())
+}
+
+fn string_array(value: &JsonValue, field: &str) -> Result<Vec<String>, String> {
+    value
+        .as_array()
+        .ok_or_else(|| format!("MCP {field} must be an array"))?
+        .iter()
+        .map(|value| {
+            value
+                .as_str()
+                .map(str::to_string)
+                .ok_or_else(|| format!("MCP {field} entries must be strings"))
+        })
+        .collect()
+}
+
+fn string_map(value: &JsonValue, field: &str) -> Result<BTreeMap<String, String>, String> {
+    value
+        .as_object()
+        .ok_or_else(|| format!("MCP {field} must be an object"))?
+        .iter()
+        .map(|(key, value)| {
+            value
+                .as_str()
+                .map(|value| (key.clone(), value.to_string()))
+                .ok_or_else(|| format!("MCP {field}.{key} must be a string"))
+        })
+        .collect()
+}
+
+fn environment_reference(value: &str) -> Option<String> {
+    value
+        .strip_prefix("${")
+        .and_then(|value| value.strip_suffix('}'))
+        .filter(|value| valid_env_name(value))
+        .map(str::to_string)
+}
+
+fn valid_env_name(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+fn text_has_literal_secret(key: &str, value: &str) -> bool {
+    secret_like(key, &JsonValue::String(value.to_string()))
+}
+
+fn standalone_agent_path_reference(value: &str) -> bool {
+    [
+        "${CLAUDE_PLUGIN_ROOT}",
+        "${CLAUDE_PLUGIN_DATA}",
+        "${PLUGIN_ROOT}",
+        "${PLUGIN_DATA}",
+    ]
+    .iter()
+    .any(|pattern| value.contains(pattern))
+}
+
+fn url_has_literal_credentials(value: &str) -> bool {
+    let without_scheme = value
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(value);
+    let authority = without_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    if authority.contains('@') {
+        return true;
+    }
+    value
+        .split_once('?')
+        .map(|(_, query)| {
+            query.split('&').any(|pair| {
+                let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+                text_has_literal_secret(key, value)
+            })
+        })
+        .unwrap_or(false)
 }
 
 pub fn render_skill(
@@ -825,7 +1330,7 @@ pub fn render_agents(
             );
             instructions.push_str(&agent.advisory_tools.join(", "));
             instructions.push_str(
-                ". Codex cannot enforce this as a per-agent allowlist; honor it as an instruction.",
+                ". Codex equivalents were enforced where available (sandbox, web search, subagents, and safely bundled MCP allowlists). Codex has no generic per-agent allowlist for remaining built-in tool distinctions; honor those as instructions.",
             );
         }
         let unhashed = render_agent_toml(
@@ -833,6 +1338,9 @@ pub fn render_agents(
             &agent.description,
             &instructions,
             agent.read_only,
+            agent.disable_web_search,
+            agent.disable_subagents,
+            &agent.mcp_tool_policies,
             agent.reasoning_effort.as_deref(),
             marketplace,
             plugin,
@@ -846,6 +1354,9 @@ pub fn render_agents(
             &agent.description,
             &instructions,
             agent.read_only,
+            agent.disable_web_search,
+            agent.disable_subagents,
+            &agent.mcp_tool_policies,
             agent.reasoning_effort.as_deref(),
             marketplace,
             plugin,
@@ -871,6 +1382,9 @@ fn render_agent_toml(
     description: &str,
     instructions: &str,
     read_only: bool,
+    disable_web_search: bool,
+    disable_subagents: bool,
+    mcp_tool_policies: &[AgentMcpToolPolicy],
     reasoning_effort: Option<&str>,
     marketplace: &str,
     plugin: &str,
@@ -894,10 +1408,29 @@ fn render_agent_toml(
     if read_only {
         output.push_str("sandbox_mode = \"read-only\"\n");
     }
+    if disable_web_search {
+        output.push_str("web_search = \"disabled\"\n");
+    }
     if let Some(effort) = reasoning_effort {
         output.push_str(&format!(
             "model_reasoning_effort = {}\n",
             toml_string(effort)
+        ));
+    }
+    if disable_subagents {
+        output.push_str("\n[agents]\nenabled = false\n");
+    }
+    for policy in mcp_tool_policies {
+        output.push_str(&format!(
+            "\n[mcp_servers.{}]\n",
+            toml_string(&policy.server)
+        ));
+        for (key, value) in &policy.server_config {
+            output.push_str(&format!("{key} = {}\n", toml_value(value)));
+        }
+        output.push_str(&format!(
+            "enabled_tools = {}\n",
+            toml_value(&json!(policy.enabled_tools))
         ));
     }
     output
@@ -1238,6 +1771,31 @@ fn toml_string(value: &str) -> String {
     serde_json::to_string(value).expect("string serialization cannot fail")
 }
 
+fn toml_value(value: &JsonValue) -> String {
+    match value {
+        JsonValue::String(value) => toml_string(value),
+        JsonValue::Bool(value) => value.to_string(),
+        JsonValue::Number(value) => value.to_string(),
+        JsonValue::Array(values) => format!(
+            "[{}]",
+            values.iter().map(toml_value).collect::<Vec<_>>().join(", ")
+        ),
+        JsonValue::Object(values) => {
+            let mut values = values.iter().collect::<Vec<_>>();
+            values.sort_by_key(|(key, _)| *key);
+            format!(
+                "{{ {} }}",
+                values
+                    .into_iter()
+                    .map(|(key, value)| format!("{} = {}", toml_string(key), toml_value(value)))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        }
+        JsonValue::Null => "\"\"".into(),
+    }
+}
+
 fn comment_value(value: &str) -> String {
     value.replace(['\r', '\n'], " ")
 }
@@ -1298,5 +1856,63 @@ mod tests {
         assert!(sanitized["config"].get("api_token").is_none());
         assert_eq!(sanitized["config"]["safe_token"], "${TOKEN}");
         assert_eq!(diagnostics.len(), 1);
+    }
+
+    #[test]
+    fn mcp_tool_policy_requires_safe_self_contained_server_config() {
+        let tools = vec![
+            "Read".to_string(),
+            "mcp__docs__search".to_string(),
+            "mcp__global__lookup".to_string(),
+        ];
+        let servers = BTreeMap::from([(
+            "docs".to_string(),
+            json!({
+                "command": "docs-server",
+                "env": {"DOCS_TOKEN": "${DOCS_TOKEN}"}
+            }),
+        )]);
+        let (policies, unresolved) = agent_mcp_tool_policies(&tools, &servers);
+        assert_eq!(policies.len(), 1);
+        assert_eq!(policies[0].server, "docs");
+        assert_eq!(policies[0].enabled_tools, vec!["search"]);
+        assert_eq!(policies[0].server_config["env_vars"], json!(["DOCS_TOKEN"]));
+        assert_eq!(unresolved, vec!["mcp__global__lookup"]);
+    }
+
+    #[test]
+    fn mcp_tool_policy_rejects_literal_credentials_and_unsupported_transports() {
+        assert!(normalize_mcp_server_config(&json!({
+            "command": "server",
+            "env": {"API_TOKEN": "literal"}
+        }))
+        .is_err());
+        assert!(normalize_mcp_server_config(&json!({
+            "type": "sse",
+            "url": "https://example.test/sse"
+        }))
+        .is_err());
+        assert!(normalize_mcp_server_config(&json!({
+            "type": "http",
+            "url": concat!("https://user:", "password@example.test/mcp")
+        }))
+        .is_err());
+    }
+
+    #[test]
+    fn mcp_http_environment_headers_map_without_secret_material() {
+        let config = normalize_mcp_server_config(&json!({
+            "type": "http",
+            "url": "https://example.test/mcp",
+            "headers": {
+                "Authorization": "Bearer ${MCP_TOKEN}",
+                "X-Tenant": "${TENANT_ID}",
+                "X-Mode": "readonly"
+            }
+        }))
+        .unwrap();
+        assert_eq!(config["bearer_token_env_var"], "MCP_TOKEN");
+        assert_eq!(config["env_http_headers"]["X-Tenant"], "TENANT_ID");
+        assert_eq!(config["http_headers"]["X-Mode"], "readonly");
     }
 }

@@ -165,9 +165,23 @@ codex plugin marketplace add "<generated-marketplace>" &&
 
 The Markdown body becomes `developer_instructions`. The source description and
 common `low`/`medium`/`high` reasoning effort are mapped. Claude model IDs are
-omitted so the Codex parent/default model is inherited. A clearly read-only
-tool set maps to `sandbox_mode = "read-only"`; other tool limits are appended as
-advisory instructions because Codex has no per-agent tool allowlist.
+omitted so the Codex parent/default model is inherited. Explicit Claude tool
+policy maps to enforceable Codex controls where possible:
+
+- read-only built-ins (`Read`, `Grep`, `Glob`, `LSP`, and optional web tools)
+  map to `sandbox_mode = "read-only"`;
+- omission of `WebSearch`/`WebFetch` maps to `web_search = "disabled"`;
+- omission of `Agent`/`Task` maps to `[agents] enabled = false`;
+- `mcp__<server>__<tool>` entries map to agent-scoped
+  `[mcp_servers.<server>] enabled_tools` only when the source plugin bundles a
+  safe, self-contained stdio or HTTP server definition. Environment references
+  are forwarded without copying their values; literal credentials, unsupported
+  transports, plugin-root-dependent launch settings, and unbundled/global MCP
+  servers remain advisory.
+
+Codex has no generic per-agent allowlist for remaining built-in tool names, so
+unrepresentable distinctions are retained in provenance and appended to the
+developer instructions with a precise compatibility advisory.
 
 Writes are atomic and hash-gated. Ownership requires both the TOML marker and a
 matching registry record; marker-only files, symlinked agent roots, and

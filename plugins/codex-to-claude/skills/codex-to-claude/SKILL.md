@@ -33,8 +33,11 @@ prints native install commands for new bundles rather than enabling them itself.
 Plugin-bundled skills are compiled from default or manifest-declared paths into
 the canonical Claude `skills/` layout. Their portable metadata, Markdown body,
 and progressive-disclosure tree are preserved; Codex invocation policy becomes
-`disable-model-invocation`, while unsupported target extensions are retained in
-provenance and reported instead of silently discarded.
+`disable-model-invocation`, and portable `allowed-tools` is retained when
+present. Codex `agents/openai.yaml` interface and MCP dependency declarations
+are retained in provenance rather than misrepresented as Claude tool
+restrictions; dependencies and allowlists are not behaviorally equivalent.
+Unsupported target extensions are reported instead of silently discarded.
 
 The sync is:
 

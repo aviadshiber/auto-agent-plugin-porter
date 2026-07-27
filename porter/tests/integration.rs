@@ -1594,12 +1594,12 @@ fn codex_plugin_skill_policy_lowers_back_to_claude() {
     .unwrap();
     fs::write(
         plugin.join("commands/manual/SKILL.md"),
-        "---\nname: manual\ndescription: Manual Codex workflow\nlicense: MIT\n---\nbody\n",
+        "---\nname: manual\ndescription: Manual Codex workflow\nlicense: MIT\nallowed-tools: Read, mcp__docs__search\n---\nbody\n",
     )
     .unwrap();
     fs::write(
         plugin.join("commands/manual/agents/openai.yaml"),
-        "policy:\n  allow_implicit_invocation: false\n",
+        "interface:\n  display_name: Manual workflow\ndependencies:\n  tools:\n    - type: mcp\n      value: docs\n      description: Documentation server\npolicy:\n  allow_implicit_invocation: false\n",
     )
     .unwrap();
     fs::write(
@@ -1629,8 +1629,21 @@ fn codex_plugin_skill_policy_lowers_back_to_claude() {
     let rendered = read(bundle.join("skills/manual/SKILL.md"));
     assert!(rendered.contains("disable-model-invocation: true"));
     assert!(rendered.contains("license: MIT"));
+    assert!(rendered.contains("allowed-tools: Read, mcp__docs__search"));
     assert!(!bundle.join("skills/manual/agents/openai.yaml").exists());
     assert!(!bundle.join("commands").exists());
+    let provenance = read(bundle.join(".agent-porter.json"));
+    assert!(provenance.contains("agents/openai.yaml.interface"));
+    assert!(provenance.contains("agents/openai.yaml.dependencies"));
+    assert!(provenance.contains("Documentation server"));
+    assert!(report.components[0]
+        .translated
+        .iter()
+        .any(|message| message.contains("allowed-tools")));
+    assert!(report.components[0]
+        .preserved_only
+        .iter()
+        .any(|message| message.contains("agents/openai.yaml.dependencies")));
 }
 
 #[test]
@@ -1681,7 +1694,10 @@ fn claude_plugin_agents_are_pending_then_activated_as_owned_codex_sidecars() {
     let toml = read(sidecar.clone());
     assert!(toml.contains("name = \"claude-store-demo-reader\""));
     assert!(toml.contains("sandbox_mode = \"read-only\""));
+    assert!(toml.contains("web_search = \"disabled\""));
+    assert!(toml.contains("[agents]\nenabled = false"));
     assert!(toml.contains("source Claude agent restricts tools to: Read, Grep, Glob"));
+    assert!(toml.contains("Codex equivalents were enforced where available"));
     assert!(toml.contains("model_reasoning_effort = \"high\""));
     assert!(!toml.contains("claude-opus-4-1"));
     assert!(read(dst.path().join("agents/.agent-porter-sidecars.json")).contains("\"maxTurns\""));
@@ -1695,6 +1711,95 @@ fn claude_plugin_agents_are_pending_then_activated_as_owned_codex_sidecars() {
         .unchanged
         .iter()
         .any(|message| message.contains("reader")));
+}
+
+#[test]
+fn claude_agent_tools_map_codex_controls_and_safe_bundled_mcp_allowlists() {
+    let src = tempfile::tempdir().unwrap();
+    let dst = tempfile::tempdir().unwrap();
+    let plugin = src.path().join("demo");
+    fs::create_dir_all(plugin.join(".claude-plugin")).unwrap();
+    fs::create_dir_all(plugin.join("agents")).unwrap();
+    fs::write(
+        plugin.join(".claude-plugin/plugin.json"),
+        r#"{
+          "name":"demo",
+          "version":"1.0.0",
+          "mcpServers":{
+            "docs":{
+              "command":"docs-server",
+              "args":["--mode","read"],
+              "env":{"MODE":"readonly","DOCS_TOKEN":"${DOCS_TOKEN}"}
+            },
+            "unsafe":{
+              "command":"unsafe-server",
+              "env":{"API_TOKEN":"literal-secret"}
+            }
+          }
+        }"#,
+    )
+    .unwrap();
+    fs::write(
+        plugin.join("agents/restricted.md"),
+        "---\nname: restricted\ndescription: Restricted reviewer\ntools: Read, Grep, LSP, mcp__docs__search, mcp__docs__lookup\n---\nReview docs.\n",
+    )
+    .unwrap();
+    fs::write(
+        plugin.join("agents/global.md"),
+        "---\nname: global\ndescription: Global MCP reviewer\ntools: Read, mcp__global__lookup\n---\nReview globally.\n",
+    )
+    .unwrap();
+    fs::write(
+        plugin.join("agents/unsafe.md"),
+        "---\nname: unsafe\ndescription: Unsafe MCP reviewer\ntools: Read, mcp__unsafe__lookup\n---\nReview unsafely.\n",
+    )
+    .unwrap();
+    install_claude_plugin(src.path(), "demo@store", &plugin);
+    let options = plugin_components_only(Agent::Claude, Agent::Codex, src.path(), dst.path());
+    let first = sync(&options).unwrap();
+    let bundle = dst
+        .path()
+        .join("porter-marketplaces/agent-porter-from-claude/plugins/claude-store-demo");
+    fs::write(
+        dst.path().join("config.toml"),
+        format!(
+            "[plugins.generated]\npath = \"{}\"\nenabled = true\n",
+            bundle.display()
+        ),
+    )
+    .unwrap();
+    let second = sync(&options).unwrap();
+
+    let restricted = read(dst.path().join("agents/claude-store-demo-restricted.toml"));
+    assert!(restricted.contains("sandbox_mode = \"read-only\""));
+    assert!(restricted.contains("web_search = \"disabled\""));
+    assert!(restricted.contains("[agents]\nenabled = false"));
+    assert!(restricted.contains("[mcp_servers.\"docs\"]"));
+    assert!(restricted.contains("command = \"docs-server\""));
+    assert!(restricted.contains("args = [\"--mode\", \"read\"]"));
+    assert!(restricted.contains("\"MODE\" = \"readonly\""));
+    assert!(restricted.contains("env_vars = [\"DOCS_TOKEN\"]"));
+    assert!(restricted.contains("enabled_tools = [\"lookup\", \"search\"]"));
+
+    let global = read(dst.path().join("agents/claude-store-demo-global.toml"));
+    assert!(!global.contains("[mcp_servers."));
+    assert!(global.contains("mcp__global__lookup"));
+    let unsafe_agent = read(dst.path().join("agents/claude-store-demo-unsafe.toml"));
+    assert!(!unsafe_agent.contains("[mcp_servers."));
+    assert!(!unsafe_agent.contains("literal-secret"));
+
+    assert!(first.components[0]
+        .pending
+        .iter()
+        .any(|message| message.contains("restricted")));
+    assert!(second.components[0]
+        .translated
+        .iter()
+        .any(|message| message.contains("tools.mcp")));
+    assert!(second.components[0]
+        .preserved_only
+        .iter()
+        .any(|message| message.contains("safe bundled server definition")));
 }
 
 #[test]

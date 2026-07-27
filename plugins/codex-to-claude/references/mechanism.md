@@ -92,4 +92,5 @@ provenance obvious.
   remain portable.
 - Codex plugins have no documented bundled-agent component to lower in this
   direction. Shared command hooks and safe MCP subsets continue through the
-  existing component compiler.
+  existing component compiler; the skill/agent IR does not redundantly parse
+  Claude-agent MCP declarations during Codex → Claude conversion.

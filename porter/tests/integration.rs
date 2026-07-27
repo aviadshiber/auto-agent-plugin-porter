@@ -1696,8 +1696,8 @@ fn claude_plugin_agents_are_pending_then_activated_as_owned_codex_sidecars() {
     assert!(toml.contains("sandbox_mode = \"read-only\""));
     assert!(toml.contains("web_search = \"disabled\""));
     assert!(toml.contains("[agents]\nenabled = false"));
-    assert!(toml.contains("source Claude agent restricts tools to: Read, Grep, Glob"));
-    assert!(toml.contains("Codex equivalents were enforced where available"));
+    assert!(toml.contains("source Claude agent allows only: Read, Grep, Glob"));
+    assert!(toml.contains("Codex equivalents were applied where exact controls exist"));
     assert!(toml.contains("model_reasoning_effort = \"high\""));
     assert!(!toml.contains("claude-opus-4-1"));
     assert!(read(dst.path().join("agents/.agent-porter-sidecars.json")).contains("\"maxTurns\""));
@@ -1734,6 +1734,10 @@ fn claude_agent_tools_map_codex_controls_and_safe_bundled_mcp_allowlists() {
             "unsafe":{
               "command":"unsafe-server",
               "env":{"API_TOKEN":"literal-secret"}
+            },
+            "unsafeArgs":{
+              "command":"unsafe-server",
+              "args":["--api-key","literal-secret"]
             }
           }
         }"#,
@@ -1752,6 +1756,46 @@ fn claude_agent_tools_map_codex_controls_and_safe_bundled_mcp_allowlists() {
     fs::write(
         plugin.join("agents/unsafe.md"),
         "---\nname: unsafe\ndescription: Unsafe MCP reviewer\ntools: Read, mcp__unsafe__lookup\n---\nReview unsafely.\n",
+    )
+    .unwrap();
+    fs::write(
+        plugin.join("agents/unsafe-args.md"),
+        "---\nname: unsafe-args\ndescription: Unsafe argument reviewer\ntools: Read, mcp__unsafeArgs__lookup\n---\nReview unsafely.\n",
+    )
+    .unwrap();
+    fs::write(
+        plugin.join("agents/permissive.md"),
+        "---\nname: permissive\ndescription: Permissive reviewer\ntools: Read, WebSearch, Agent, mcp__docs__*\n---\nReview broadly.\n",
+    )
+    .unwrap();
+    fs::write(
+        plugin.join("agents/scoped.md"),
+        "---\nname: scoped\ndescription: Scoped reviewer\ntools: Read, WebSearch, WebFetch(domain:example.com), Agent(worker)\n---\nReview within scope.\n",
+    )
+    .unwrap();
+    fs::write(
+        plugin.join("agents/denied.md"),
+        "---\nname: denied\ndescription: Denied reviewer\ntools: Read, WebSearch, Agent\ndisallowedTools: WebSearch, Agent\n---\nReview without web or delegation.\n",
+    )
+    .unwrap();
+    fs::write(
+        plugin.join("agents/mcp-denied.md"),
+        "---\nname: mcp-denied\ndescription: MCP deny reviewer\ndisallowedTools: mcp__docs__delete\n---\nReview without deletion.\n",
+    )
+    .unwrap();
+    fs::write(
+        plugin.join("agents/no-policy.md"),
+        "---\nname: no-policy\ndescription: Inherited policy reviewer\n---\nReview with inherited defaults.\n",
+    )
+    .unwrap();
+    fs::write(
+        plugin.join("agents/empty-policy.md"),
+        "---\nname: empty-policy\ndescription: Empty policy reviewer\ntools: []\n---\nReview without tools.\n",
+    )
+    .unwrap();
+    fs::write(
+        plugin.join("agents/fetch-only.md"),
+        "---\nname: fetch-only\ndescription: Fetch-only reviewer\ntools: Read, WebFetch(domain:example.com)\n---\nFetch only from the allowed domain.\n",
     )
     .unwrap();
     install_claude_plugin(src.path(), "demo@store", &plugin);
@@ -1780,6 +1824,15 @@ fn claude_agent_tools_map_codex_controls_and_safe_bundled_mcp_allowlists() {
     assert!(restricted.contains("\"MODE\" = \"readonly\""));
     assert!(restricted.contains("env_vars = [\"DOCS_TOKEN\"]"));
     assert!(restricted.contains("enabled_tools = [\"lookup\", \"search\"]"));
+    let restricted_toml: toml::Value = toml::from_str(&restricted).unwrap();
+    assert_eq!(
+        restricted_toml["mcp_servers"]["docs"]["enabled_tools"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(restricted.contains("inherit parent MCP servers"));
 
     let global = read(dst.path().join("agents/claude-store-demo-global.toml"));
     assert!(!global.contains("[mcp_servers."));
@@ -1787,19 +1840,80 @@ fn claude_agent_tools_map_codex_controls_and_safe_bundled_mcp_allowlists() {
     let unsafe_agent = read(dst.path().join("agents/claude-store-demo-unsafe.toml"));
     assert!(!unsafe_agent.contains("[mcp_servers."));
     assert!(!unsafe_agent.contains("literal-secret"));
+    let unsafe_args = read(dst.path().join("agents/claude-store-demo-unsafe-args.toml"));
+    assert!(!unsafe_args.contains("[mcp_servers."));
+    assert!(!unsafe_args.contains("literal-secret"));
+
+    let permissive = read(dst.path().join("agents/claude-store-demo-permissive.toml"));
+    let permissive_toml: toml::Value = toml::from_str(&permissive).unwrap();
+    assert!(permissive_toml.get("web_search").is_none());
+    assert!(permissive_toml.get("agents").is_none());
+    assert!(permissive_toml.get("sandbox_mode").is_none());
+    assert!(permissive_toml["mcp_servers"]["docs"]
+        .get("enabled_tools")
+        .is_none());
+
+    let scoped = read(dst.path().join("agents/claude-store-demo-scoped.toml"));
+    let scoped_toml: toml::Value = toml::from_str(&scoped).unwrap();
+    assert!(scoped_toml.get("web_search").is_none());
+    assert!(scoped_toml.get("agents").is_none());
+    assert!(scoped.contains("WebFetch(domain:example.com)"));
+    assert!(scoped.contains("Agent(worker)"));
+
+    let denied = read(dst.path().join("agents/claude-store-demo-denied.toml"));
+    let denied_toml: toml::Value = toml::from_str(&denied).unwrap();
+    assert_eq!(denied_toml["web_search"].as_str(), Some("disabled"));
+    assert_eq!(denied_toml["agents"]["enabled"].as_bool(), Some(false));
+    assert_eq!(denied_toml["sandbox_mode"].as_str(), Some("read-only"));
+    assert!(denied.contains("The source Claude agent denies: WebSearch, Agent"));
+
+    let mcp_denied = read(dst.path().join("agents/claude-store-demo-mcp-denied.toml"));
+    let mcp_denied_toml: toml::Value = toml::from_str(&mcp_denied).unwrap();
+    assert_eq!(
+        mcp_denied_toml["mcp_servers"]["docs"]["disabled_tools"][0].as_str(),
+        Some("delete")
+    );
+
+    let no_policy = read(dst.path().join("agents/claude-store-demo-no-policy.toml"));
+    let no_policy_toml: toml::Value = toml::from_str(&no_policy).unwrap();
+    assert!(no_policy_toml.get("sandbox_mode").is_none());
+    assert!(no_policy_toml.get("web_search").is_none());
+    assert!(no_policy_toml.get("agents").is_none());
+    assert!(!no_policy.contains("Compatibility advisory"));
+
+    let empty_policy = read(
+        dst.path()
+            .join("agents/claude-store-demo-empty-policy.toml"),
+    );
+    let empty_policy_toml: toml::Value = toml::from_str(&empty_policy).unwrap();
+    assert_eq!(
+        empty_policy_toml["sandbox_mode"].as_str(),
+        Some("read-only")
+    );
+    assert_eq!(empty_policy_toml["web_search"].as_str(), Some("disabled"));
+    assert_eq!(
+        empty_policy_toml["agents"]["enabled"].as_bool(),
+        Some(false)
+    );
+    assert!(empty_policy.contains("empty tool allowlist"));
+
+    let fetch_only = read(dst.path().join("agents/claude-store-demo-fetch-only.toml"));
+    let fetch_only_toml: toml::Value = toml::from_str(&fetch_only).unwrap();
+    assert_eq!(fetch_only_toml["web_search"].as_str(), Some("disabled"));
+    assert!(fetch_only.contains("WebFetch(domain:example.com)"));
 
     assert!(first.components[0]
         .pending
         .iter()
         .any(|message| message.contains("restricted")));
     assert!(second.components[0]
-        .translated
+        .preserved_only
         .iter()
-        .any(|message| message.contains("tools.mcp")));
+        .any(|message| message.contains("parent MCP servers")));
     assert!(second.components[0]
         .preserved_only
         .iter()
-        .any(|message| message.contains("safe bundled server definition")));
+        .any(|message| message.contains("literal credential")));
 }
 
 #[test]
@@ -2403,6 +2517,8 @@ fn claude_plugin_root_skill_and_commands_lower_into_runnable_codex_layout() {
     assert!(rendered.contains("parallel `spawn_agent` calls"));
     assert!(rendered.contains("`$ARGUMENTS` and `$1`…`$9`"));
     assert!(rendered.contains("not the generated plugin root"));
+    assert!(rendered.contains("point `CLAUDE_HOME` at a writable target-owned path"));
+    assert!(rendered.contains("Newly created sidecars become discoverable"));
     assert!(rendered.contains(
         "`correctness-reviewer` → `claude-deeperdive-review-ensemble-correctness-reviewer`"
     ));

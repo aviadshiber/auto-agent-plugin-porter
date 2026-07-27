@@ -36,7 +36,10 @@ and progressive-disclosure tree are preserved; Codex invocation policy becomes
 `disable-model-invocation`, and portable `allowed-tools` is retained when
 present. Codex `agents/openai.yaml` interface and MCP dependency declarations
 are retained in provenance rather than misrepresented as Claude tool
-restrictions; dependencies and allowlists are not behaviorally equivalent.
+restrictions; dependencies and allowlists are not behaviorally equivalent. The
+file is parsed once per skill for policy and provenance. Claude-agent MCP
+discovery is not run on this reverse path; plugin MCP translation remains in
+the existing component compiler.
 Unsupported target extensions are reported instead of silently discarded.
 
 The sync is:

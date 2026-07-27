@@ -82,16 +82,24 @@ installed and enabled through Codex's native flow. The next sync creates owned
 sidecars under `$CODEX_HOME/agents/` named
 `claude-<marketplace>-<plugin>-<agent>.toml`. Common reasoning effort values
 are lowered and Claude model IDs are omitted to inherit the Codex default.
-Tool policy uses enforceable Codex equivalents where available: read-only
-sandboxing, disabled web search, disabled recursive subagents, and
-agent-scoped MCP `enabled_tools` allowlists when the source plugin bundles a
-safe, self-contained server definition. Codex has no generic per-agent
-allowlist for its remaining built-in tool names, so only those distinctions
-remain explicit advisory instructions. Sidecars are hash-gated, atomic,
+Claude `tools` allowlists and `disallowedTools` denylists use enforceable Codex
+equivalents where available: read-only sandboxing, disabled web search, disabled
+recursive subagents, and per-server MCP `enabled_tools`/`disabled_tools` when
+the source plugin bundles a safe standalone server definition. Scoped Claude
+rules remain advisory when Codex cannot express their scope. Codex custom
+agents also inherit parent MCP servers and cannot clear unlisted servers, so
+the porter never reports the complete Claude MCP allowlist as enforced.
+Remaining distinctions are preserved in provenance and appended as binding
+advisory instructions. Parent live permission overrides can still supersede
+sidecar defaults. Sidecars are hash-gated, atomic,
 non-clobbering, and pruned when their source plugin is removed or disabled.
 Activation requires the exact generated marketplace path; sidecar updates and
 pruning require matching ownership-registry provenance, not a forgeable file
-comment alone.
+comment alone. Because Codex discovers custom-agent roles at session startup,
+sidecars created by a session-start sync become callable in the next session.
+Preserved Claude workflows that write through `CLAUDE_HOME` are redirected by
+their portability guidance to a writable target-owned temporary path rather
+than falling back to `~/.claude`.
 
 The sync is safe by construction:
 

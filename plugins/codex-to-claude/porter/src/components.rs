@@ -1059,7 +1059,10 @@ fn codex_root_skill_prelude(
              (not the generated plugin root), then load and follow the matching file. \
              Treat Claude `$ARGUMENTS` and `$1`…`$9` placeholders as references to the \
              current user request, never as literal shell variables. Command frontmatter \
-             tool restrictions are advisory:",
+             tool restrictions are advisory. Before running a preserved script that writes \
+             through `${CLAUDE_HOME}`, point `CLAUDE_HOME` at a writable target-owned path \
+             (prefer the workflow's temporary directory); never let it fall back to \
+             `$HOME/.claude` inside Codex:",
         );
         for command in &skill.command_entrypoints {
             output.push_str(&format!("\n- `/{command}` → `commands/{command}.md`"));
@@ -1075,7 +1078,9 @@ fn codex_root_skill_prelude(
              Agent calls into parallel `spawn_agent` calls and collect their results \
              with the Codex agent-wait primitive. If a source agent has no mapping below, \
              do not invoke an unrelated same-named agent; report that delegation as \
-             unavailable and cover it locally:",
+             unavailable and cover it locally. Newly created sidecars become discoverable \
+             only in a new Codex session; if a mapped `agent_type` is unknown immediately \
+             after sync, restart Codex once:",
         );
         for agent in agents {
             output.push_str(&format!(

@@ -108,8 +108,20 @@ fn cmd_sync(args: &[String]) -> agent_porter::Result<ExitCode> {
         eprintln!("agent-porter: warning: {action} {pruned}");
     }
     for component in &report.components {
+        for install in &component.pending_install {
+            eprintln!("agent-porter: install: {install}");
+        }
+        for pending in &component.pending {
+            eprintln!("agent-porter: pending: {pending}");
+        }
         for degraded in &component.degraded {
             eprintln!("agent-porter: warning: degraded {degraded}");
+        }
+        for preserved in &component.preserved_only {
+            eprintln!("agent-porter: warning: preserved-only {preserved}");
+        }
+        for conflicted in &component.conflicted {
+            eprintln!("agent-porter: warning: conflicted {conflicted}");
         }
         for failed in &component.failed {
             eprintln!("agent-porter: warning: {failed}");
@@ -166,7 +178,7 @@ fn cmd_doctor(args: &[String]) -> agent_porter::Result<ExitCode> {
     let mut rows = Vec::new();
     for a in [Agent::Claude, Agent::Codex] {
         match a.config_dir() {
-            Ok(d) => rows.push(serde_json::json!({"agent":a.as_str(),"config":d,"skills_present":d.join("skills").is_dir(),"plugins_state_present":d.join("installed_plugins.json").is_file(),"hooks_present":d.join("hooks.json").is_file(),"mcp_present":d.join(".mcp.json").is_file() })),
+            Ok(d) => rows.push(serde_json::json!({"agent":a.as_str(),"config":d,"skills_present":d.join("skills").is_dir(),"plugins_state_present":d.join("plugins/installed_plugins.json").is_file() || d.join("installed_plugins.json").is_file(),"hooks_present":d.join("hooks.json").is_file(),"mcp_present":d.join(".mcp.json").is_file() })),
             Err(e) => rows.push(serde_json::json!({"agent":a.as_str(),"error":e})),
         }
     }

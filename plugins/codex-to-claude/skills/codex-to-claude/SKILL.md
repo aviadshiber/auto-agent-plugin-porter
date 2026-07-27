@@ -1,6 +1,6 @@
 ---
 name: codex-to-claude
-description: Mirror enabled OpenAI Codex CLI skills, installed plugins, global hooks, and MCP configuration into Claude Code as target-native generated bundles. Use when Codex configuration is missing in Claude, after a change, to inspect compatibility degradations, force a re-sync, or troubleshoot. Requires the Rust toolchain. Auto-invoke on: codex skills missing in claude, port codex to claude, sync codex skills, agent porter.
+description: "Mirror enabled OpenAI Codex CLI skills, installed plugins, global hooks, and MCP configuration into Claude Code as target-native generated bundles. Use when Codex configuration is missing in Claude, after a change, to inspect compatibility degradations, force a re-sync, or troubleshoot. Requires the Rust toolchain. Auto-invoke on: codex skills missing in claude, port codex to claude, sync codex skills, agent porter."
 allowed-tools: Bash, Read
 metadata:
   compatibility:
@@ -30,6 +30,11 @@ Claude's dialect. The Codex `agents/openai.yaml` invocation policy
 default pipeline also compiles explicitly enabled installed plugins and the
 supported global hook/MCP subset into a porter-owned target marketplace; it
 prints native install commands for new bundles rather than enabling them itself.
+Plugin-bundled skills are compiled from default or manifest-declared paths into
+the canonical Claude `skills/` layout. Their portable metadata, Markdown body,
+and progressive-disclosure tree are preserved; Codex invocation policy becomes
+`disable-model-invocation`, while unsupported target extensions are retained in
+provenance and reported instead of silently discarded.
 
 The sync is:
 

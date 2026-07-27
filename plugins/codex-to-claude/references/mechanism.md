@@ -75,7 +75,19 @@ provenance obvious.
 
 ## Scope (this release)
 
-- Ports **user-level skills** (`<config>/skills/`). Plugin-bundled skills and
-  full plugin components (commands, agents, MCP servers) are **not** ported yet.
-- Does **not** yet port hooks across agents.
-- These are tracked as follow-ups; the engine is structured to add them.
+- Ports user-level skills and compiles skills from explicitly installed,
+  enabled Codex plugins. Both default and manifest-declared skill paths are
+  normalized into the generated Claude plugin's canonical `skills/` layout.
+- Preserves the portable `SKILL.md` core, license/compatibility/safe metadata,
+  and progressive-disclosure files. Codex
+  `policy.allow_implicit_invocation: false` maps to Claude
+  `disable-model-invocation: true`.
+- Records target-specific and unknown fields in `.agent-porter.json`
+  provenance, with translated, preserved-only, unsupported, conflicted,
+  pending, and failed compatibility reporting.
+- Excludes literal secret-like metadata and credential resource files instead
+  of duplicating them into the generated marketplace; environment references
+  remain portable.
+- Codex plugins have no documented bundled-agent component to lower in this
+  direction. Shared command hooks and safe MCP subsets continue through the
+  existing component compiler.

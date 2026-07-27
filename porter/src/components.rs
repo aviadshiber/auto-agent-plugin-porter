@@ -8,6 +8,7 @@
 
 use crate::agent::Agent;
 use crate::hashing::hash_tree;
+use crate::plugin_components::{self, CompatibilityClass, PluginComponentIr, RenderedAgent};
 use crate::sync::SyncOptions;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -70,11 +71,15 @@ impl Components {
 #[derive(Default, Debug, Serialize)]
 pub struct ComponentReport {
     pub discovered: Vec<String>,
+    pub translated: Vec<String>,
     pub generated: Vec<String>,
     pub unchanged: Vec<String>,
+    pub pending: Vec<String>,
     pub pending_install: Vec<String>,
     pub refreshed: Vec<String>,
     pub degraded: Vec<String>,
+    pub preserved_only: Vec<String>,
+    pub conflicted: Vec<String>,
     pub skipped: Vec<String>,
     /// Source plugins suppressed by an enabled target-native plugin with the
     /// same manifest name. Entries include the native manifest path.
@@ -313,7 +318,14 @@ fn sync_plugins(opts: &SyncOptions, report: &mut ComponentReport) -> crate::Resu
     let bundles = root.join("plugins");
     let mut entries = Vec::new();
     let mut desired = HashSet::new();
+    let mut desired_agents = HashSet::new();
+    let mut active_agent_provenance = serde_json::Map::new();
+    let existing_agent_provenance = load_agent_provenance(&opts.target_dir);
     let native = target_native_plugins(opts, report);
+    let active_target_plugins = installed_plugins(opts.target, &opts.target_dir)
+        .into_iter()
+        .filter_map(|(_, path)| manifest_name(&path, opts.target))
+        .collect::<HashSet<_>>();
     let mut suppressed = HashMap::new();
     for (id, path) in installed_plugins(opts.source, &opts.source_dir) {
         if is_porter_bundle(&path) {
@@ -325,7 +337,7 @@ fn sync_plugins(opts: &SyncOptions, report: &mut ComponentReport) -> crate::Resu
         let (marketplace, plugin) = split_id(&id, &path);
         let name = bundle_name(opts.source, &marketplace, &plugin);
         let out = bundles.join(&name);
-        let Some(manifest_name) = manifest_name(&path, opts.source) else {
+        let Some(manifest) = plugin_manifest(&path, opts.source) else {
             report
                 .degraded
                 .push(format!("plugin {id}: missing or malformed source manifest"));
@@ -337,9 +349,23 @@ fn sync_plugins(opts: &SyncOptions, report: &mut ComponentReport) -> crate::Resu
                 if let Some(hash) = read_sidecar_hash(&out) {
                     entries.push(catalog_entry(opts.target, &name, &hash));
                 }
+                retain_existing_agents_for_plugin(
+                    opts,
+                    &name,
+                    active_target_plugins.contains(&name),
+                    &existing_agent_provenance,
+                    &mut desired_agents,
+                    &mut active_agent_provenance,
+                    report,
+                );
             }
             continue;
         };
+        let manifest_name = manifest
+            .get("name")
+            .and_then(Value::as_str)
+            .expect("plugin_manifest validates name")
+            .to_string();
         if let Some(native_path) = native.get(&manifest_name) {
             report.skipped_native_plugin.push(format!(
                 "{manifest_name}; native plugin found at {}",
@@ -350,10 +376,57 @@ fn sync_plugins(opts: &SyncOptions, report: &mut ComponentReport) -> crate::Resu
         }
         desired.insert(name.clone());
         report.discovered.push(name.clone());
-        let hash = match hash_tree(&path) {
+        let source_hash = match hash_tree(&path) {
             Ok(h) => h,
             Err(e) => {
                 report.failed.push(format!("{name}: {e}"));
+                retain_existing_agents_for_plugin(
+                    opts,
+                    &name,
+                    active_target_plugins.contains(&name),
+                    &existing_agent_provenance,
+                    &mut desired_agents,
+                    &mut active_agent_provenance,
+                    report,
+                );
+                continue;
+            }
+        };
+        let ir = match plugin_components::discover(&path, opts.source, &manifest) {
+            Ok(ir) => ir,
+            Err(error) => {
+                report.failed.push(format!("{name}: {error}"));
+                // The source plugin is still installed and enabled.  Keep the
+                // last valid bundle until its required component is fixed.
+                if let Some(hash) = read_sidecar_hash(&out) {
+                    entries.push(catalog_entry(opts.target, &name, &hash));
+                }
+                retain_existing_agents_for_plugin(
+                    opts,
+                    &name,
+                    active_target_plugins.contains(&name),
+                    &existing_agent_provenance,
+                    &mut desired_agents,
+                    &mut active_agent_provenance,
+                    report,
+                );
+                continue;
+            }
+        };
+        classify_diagnostics(&ir, report);
+        let hash = match plugin_components::render_hash(&source_hash, opts.target, &ir) {
+            Ok(hash) => hash,
+            Err(error) => {
+                report.failed.push(format!("{name}: {error}"));
+                retain_existing_agents_for_plugin(
+                    opts,
+                    &name,
+                    active_target_plugins.contains(&name),
+                    &existing_agent_provenance,
+                    &mut desired_agents,
+                    &mut active_agent_provenance,
+                    report,
+                );
                 continue;
             }
         };
@@ -361,21 +434,50 @@ fn sync_plugins(opts: &SyncOptions, report: &mut ComponentReport) -> crate::Resu
         if old.as_deref() == Some(&hash) {
             report.unchanged.push(name.clone());
             entries.push(catalog_entry(opts.target, &name, &hash));
-            continue;
-        }
-        if !opts.dry_run {
-            if let Err(e) = stage_plugin(&path, &out, opts, &name, &id, &hash, report) {
-                report.failed.push(format!("{name}: {e}"));
-                continue;
+        } else {
+            if !opts.dry_run {
+                if let Err(e) = stage_plugin(&path, &out, opts, &id, &hash, &ir, report) {
+                    report.failed.push(format!("{name}: {e}"));
+                    retain_existing_agents_for_plugin(
+                        opts,
+                        &name,
+                        active_target_plugins.contains(&name),
+                        &existing_agent_provenance,
+                        &mut desired_agents,
+                        &mut active_agent_provenance,
+                        report,
+                    );
+                    continue;
+                }
+            }
+            report.generated.push(name.clone());
+            if old.is_some() && opts.plugin_refresh {
+                report.refreshed.push(name.clone());
+            } else {
+                report
+                    .pending_install
+                    .push(native_install(opts.target, &root, &name));
             }
         }
-        report.generated.push(name.clone());
-        if old.is_some() && opts.plugin_refresh {
-            report.refreshed.push(name.clone());
-        } else {
-            report
-                .pending_install
-                .push(native_install(opts.target, &root, &name));
+        if opts.source == Agent::Claude && opts.target == Agent::Codex {
+            let rendered_agents = plugin_components::render_agents(&ir, &marketplace, &plugin)?;
+            if active_target_plugins.contains(&name) {
+                reconcile_plugin_agents(
+                    opts,
+                    &name,
+                    rendered_agents,
+                    &mut desired_agents,
+                    &mut active_agent_provenance,
+                    report,
+                )?;
+            } else {
+                for agent in rendered_agents {
+                    report.pending.push(format!(
+                        "agent {}: waiting for generated plugin {name} to be installed and enabled",
+                        agent.stable_name
+                    ));
+                }
+            }
         }
         entries.push(catalog_entry(opts.target, &name, &hash));
     }
@@ -393,6 +495,9 @@ fn sync_plugins(opts: &SyncOptions, report: &mut ComponentReport) -> crate::Resu
     }
     if !opts.dry_run {
         publish_catalog(opts.target, &root, entries)?;
+    }
+    if opts.source == Agent::Claude && opts.target == Agent::Codex {
+        reconcile_stale_agents(opts, &desired_agents, &active_agent_provenance, report)?;
     }
     Ok(())
 }
@@ -473,15 +578,23 @@ fn split_id(id: &str, path: &Path) -> (String, String) {
     )
 }
 fn manifest_name(path: &Path, source: Agent) -> Option<String> {
+    plugin_manifest(path, source)?
+        .get("name")?
+        .as_str()
+        .map(str::to_string)
+}
+
+fn plugin_manifest(path: &Path, source: Agent) -> Option<Value> {
     let path = path.join(match source {
         Agent::Claude => ".claude-plugin/plugin.json",
         Agent::Codex => ".codex-plugin/plugin.json",
     });
-    serde_json::from_str::<Value>(&fs::read_to_string(path).ok()?)
-        .ok()?
-        .get("name")?
-        .as_str()
-        .map(str::to_string)
+    let value = serde_json::from_str::<Value>(&fs::read_to_string(path).ok()?).ok()?;
+    value
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())?;
+    Some(value)
 }
 
 /// Build the enabled target-native plugin inventory.  The existing state
@@ -518,11 +631,15 @@ fn stage_plugin(
     src: &Path,
     out: &Path,
     opts: &SyncOptions,
-    name: &str,
     source_key: &str,
     hash: &str,
+    ir: &PluginComponentIr,
     report: &mut ComponentReport,
 ) -> crate::Result<()> {
+    let name = out
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("bundle has no usable name")?;
     let parent = out.parent().ok_or("bundle has no parent")?;
     fs::create_dir_all(parent)?;
     let stage = parent.join(format!(".{}.staging.{}", name, std::process::id()));
@@ -532,6 +649,25 @@ fn stage_plugin(
         let _ = fs::remove_dir_all(&stage);
         return Err(e.into());
     }
+    remove_source_component_roots(&stage, ir)?;
+    let mut rendered_skills = Vec::new();
+    let mut seen_skill_names = HashSet::new();
+    for skill in &ir.skills {
+        let safe_name = plugin_components::safe_name(&skill.name);
+        if !seen_skill_names.insert(safe_name.clone()) {
+            let _ = fs::remove_dir_all(&stage);
+            return Err(format!("duplicate canonical skill name {safe_name:?}").into());
+        }
+        let provenance = plugin_components::copy_skill_tree(
+            skill,
+            &stage.join("skills").join(&safe_name),
+            opts.target,
+        )?;
+        rendered_skills.push(provenance);
+        report
+            .translated
+            .push(format!("plugin {name}: skill {}", skill.name));
+    }
     let manifest_dir = stage.join(if opts.target == Agent::Codex {
         ".codex-plugin"
     } else {
@@ -539,14 +675,22 @@ fn stage_plugin(
     });
     fs::create_dir_all(&manifest_dir)?;
     let manifest = if opts.target == Agent::Codex {
-        json!({"name":name,"version":format!("0.3.0+porter.{}", &hash[..12]),"skills":"./skills/","interface":{"displayName":name,"category":"Developer Tools"}})
+        json!({"name":name,"version":format!("{}+porter.{}", crate::PORTER_VERSION, &hash[..12]),"skills":"./skills/","interface":{"displayName":name,"category":"Developer Tools"}})
     } else {
-        json!({"name":name,"version":format!("0.3.0+porter.{}", &hash[..12]),"description":"Generated by agent-porter"})
+        json!({"name":name,"version":format!("{}+porter.{}", crate::PORTER_VERSION, &hash[..12]),"description":"Generated by agent-porter","skills":"./skills/"})
     };
     write_json(&manifest_dir.join("plugin.json"), &manifest)?;
     write_json(
         &stage.join(".agent-porter.json"),
-        &json!({"ported_by":crate::PORTER_ID,"porter_version":crate::PORTER_VERSION,"source_agent":opts.source.as_str(),"source_key":source_key,"render_hash":hash,"compatibility":report.degraded}),
+        &json!({
+            "ported_by":crate::PORTER_ID,
+            "porter_version":crate::PORTER_VERSION,
+            "source_agent":opts.source.as_str(),
+            "source_key":source_key,
+            "render_hash":hash,
+            "components": plugin_components::component_provenance(ir),
+            "rendered_skills": rendered_skills,
+        }),
     )?;
     if out.exists() {
         let old = parent.join(format!(".{}.old.{}", name, std::process::id()));
@@ -598,11 +742,266 @@ fn copy_bundle(root: &Path, cur: &Path, dst: &Path) -> std::io::Result<()> {
     }
     Ok(())
 }
+
+fn remove_source_component_roots(stage: &Path, ir: &PluginComponentIr) -> crate::Result<()> {
+    let mut roots = HashSet::new();
+    for source in ir
+        .skills
+        .iter()
+        .map(|skill| &skill.source.source_path)
+        .chain(ir.agents.iter().map(|agent| &agent.source.source_path))
+    {
+        if let Some(first) = Path::new(source).components().next() {
+            roots.insert(first.as_os_str().to_owned());
+        }
+    }
+    for root in roots {
+        let path = stage.join(root);
+        if path.is_dir() {
+            fs::remove_dir_all(path)?;
+        } else if path.is_file() {
+            fs::remove_file(path)?;
+        }
+    }
+    Ok(())
+}
+
+fn classify_diagnostics(ir: &PluginComponentIr, report: &mut ComponentReport) {
+    for diagnostic in &ir.diagnostics {
+        let message = format!(
+            "{} {}: {}",
+            diagnostic.component, diagnostic.field, diagnostic.message
+        );
+        match diagnostic.class {
+            CompatibilityClass::Translated => report.translated.push(message),
+            CompatibilityClass::PreservedOnly => report.preserved_only.push(message),
+            CompatibilityClass::Unsupported => report.degraded.push(message),
+        }
+    }
+}
+
+fn load_agent_provenance(target_dir: &Path) -> serde_json::Map<String, Value> {
+    fs::read_to_string(
+        target_dir
+            .join("agents")
+            .join(".agent-porter-sidecars.json"),
+    )
+    .ok()
+    .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+    .and_then(|value| value.get("agents").and_then(Value::as_object).cloned())
+    .unwrap_or_default()
+}
+
+fn retain_existing_agents_for_plugin(
+    opts: &SyncOptions,
+    plugin_bundle: &str,
+    target_plugin_active: bool,
+    existing_provenance: &serde_json::Map<String, Value>,
+    desired: &mut HashSet<String>,
+    provenance: &mut serde_json::Map<String, Value>,
+    report: &mut ComponentReport,
+) {
+    if opts.source != Agent::Claude || opts.target != Agent::Codex || !target_plugin_active {
+        return;
+    }
+    let root = opts.target_dir.join("agents");
+    let Ok(entries) = fs::read_dir(&root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|extension| extension.to_str()) != Some("toml")
+            || !matches!(owned_agent_hash(&path), AgentOwnership::Owned(_))
+        {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let source_marketplace = text
+            .lines()
+            .find_map(|line| line.strip_prefix("# source_marketplace = "));
+        let source_plugin = text
+            .lines()
+            .find_map(|line| line.strip_prefix("# source_plugin = "));
+        let Some((source_marketplace, source_plugin)) = source_marketplace.zip(source_plugin)
+        else {
+            continue;
+        };
+        if bundle_name(Agent::Claude, source_marketplace, source_plugin) != plugin_bundle {
+            continue;
+        }
+        let filename = entry.file_name().to_string_lossy().to_string();
+        desired.insert(filename.clone());
+        provenance.insert(
+            filename.clone(),
+            existing_provenance
+                .get(&filename)
+                .cloned()
+                .unwrap_or_else(|| {
+                    json!({
+                        "ported_by": crate::PORTER_ID,
+                        "source_plugin": plugin_bundle,
+                        "status": "preserved-only",
+                    })
+                }),
+        );
+        report.preserved_only.push(format!(
+            "agent {filename}: retained last valid sidecar because the source plugin is invalid"
+        ));
+    }
+}
+
+fn reconcile_plugin_agents(
+    opts: &SyncOptions,
+    plugin_bundle: &str,
+    agents: Vec<RenderedAgent>,
+    desired: &mut HashSet<String>,
+    provenance: &mut serde_json::Map<String, Value>,
+    report: &mut ComponentReport,
+) -> crate::Result<()> {
+    let root = opts.target_dir.join("agents");
+    for agent in agents {
+        let filename = format!("{}.toml", agent.stable_name);
+        desired.insert(filename.clone());
+        provenance.insert(
+            filename.clone(),
+            json!({
+                "ported_by": crate::PORTER_ID,
+                "porter_version": crate::PORTER_VERSION,
+                "source_plugin": plugin_bundle,
+                "source_name": agent.source_name,
+                "source_path": agent.source_path,
+                "render_hash": agent.render_hash,
+                "source_only_fields": agent.provenance,
+                "status": "translated",
+            }),
+        );
+        let path = root.join(&filename);
+        match owned_agent_hash(&path) {
+            AgentOwnership::Absent => {
+                if !opts.dry_run {
+                    write_atomic_text(&path, &agent.toml)?;
+                }
+                report.translated.push(format!(
+                    "agent {}: created Codex sidecar",
+                    agent.stable_name
+                ));
+            }
+            AgentOwnership::Owned(hash) if hash == agent.render_hash => {
+                report
+                    .unchanged
+                    .push(format!("agent {}", agent.stable_name));
+            }
+            AgentOwnership::Owned(_) => {
+                if !opts.dry_run {
+                    write_atomic_text(&path, &agent.toml)?;
+                }
+                report.translated.push(format!(
+                    "agent {}: updated Codex sidecar",
+                    agent.stable_name
+                ));
+            }
+            AgentOwnership::Conflict => {
+                desired.remove(&filename);
+                provenance.remove(&filename);
+                report.conflicted.push(format!(
+                    "agent {}: target {} is not porter-owned; left untouched",
+                    agent.stable_name,
+                    path.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+enum AgentOwnership {
+    Absent,
+    Owned(String),
+    Conflict,
+}
+
+fn owned_agent_hash(path: &Path) -> AgentOwnership {
+    if !path.exists() {
+        return AgentOwnership::Absent;
+    }
+    let Ok(text) = fs::read_to_string(path) else {
+        return AgentOwnership::Conflict;
+    };
+    let owned = text
+        .lines()
+        .any(|line| line == format!("# ported_by = {}", crate::PORTER_ID));
+    if !owned {
+        return AgentOwnership::Conflict;
+    }
+    let hash = text
+        .lines()
+        .find_map(|line| line.strip_prefix("# render_hash = "))
+        .unwrap_or_default()
+        .to_string();
+    AgentOwnership::Owned(hash)
+}
+
+fn reconcile_stale_agents(
+    opts: &SyncOptions,
+    desired: &HashSet<String>,
+    provenance: &serde_json::Map<String, Value>,
+    report: &mut ComponentReport,
+) -> crate::Result<()> {
+    let root = opts.target_dir.join("agents");
+    if let Ok(entries) = fs::read_dir(&root) {
+        for entry in entries.flatten() {
+            let filename = entry.file_name().to_string_lossy().to_string();
+            if entry.path().extension().and_then(|ext| ext.to_str()) != Some("toml")
+                || desired.contains(&filename)
+            {
+                continue;
+            }
+            if matches!(owned_agent_hash(&entry.path()), AgentOwnership::Owned(_)) {
+                if !opts.dry_run {
+                    fs::remove_file(entry.path())?;
+                }
+                report.translated.push(format!(
+                    "agent {filename}: pruned inactive or stale sidecar"
+                ));
+            }
+        }
+    }
+    if !opts.dry_run && (!provenance.is_empty() || root.is_dir()) {
+        write_json(
+            &root.join(".agent-porter-sidecars.json"),
+            &json!({
+                "ported_by": crate::PORTER_ID,
+                "porter_version": crate::PORTER_VERSION,
+                "agents": provenance,
+            }),
+        )?;
+    }
+    Ok(())
+}
+
+fn write_atomic_text(path: &Path, contents: &str) -> crate::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("agent sidecar has no file name")?;
+    let temporary = path.with_file_name(format!(".{name}.tmp.{}", std::process::id()));
+    fs::write(&temporary, contents)?;
+    if let Err(error) = fs::rename(&temporary, path) {
+        let _ = fs::remove_file(&temporary);
+        return Err(error.into());
+    }
+    Ok(())
+}
 fn catalog_entry(target: Agent, name: &str, hash: &str) -> Value {
     if target == Agent::Codex {
-        json!({"name":name,"version":format!("0.3.0+porter.{}",&hash[..12]),"source":"./plugins/".to_string()+name,"policy":{"installation":"AVAILABLE","authentication":"ON_USE","products":["CODEX"]},"category":"Developer Tools"})
+        json!({"name":name,"version":format!("{}+porter.{}",crate::PORTER_VERSION,&hash[..12]),"source":"./plugins/".to_string()+name,"policy":{"installation":"AVAILABLE","authentication":"ON_USE","products":["CODEX"]},"category":"Developer Tools"})
     } else {
-        json!({"name":name,"version":format!("0.3.0+porter.{}",&hash[..12]),"source":"./plugins/".to_string()+name})
+        json!({"name":name,"version":format!("{}+porter.{}",crate::PORTER_VERSION,&hash[..12]),"source":"./plugins/".to_string()+name})
     }
 }
 fn publish_catalog(target: Agent, root: &Path, plugins: Vec<Value>) -> crate::Result<()> {

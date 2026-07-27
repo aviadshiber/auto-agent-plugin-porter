@@ -23,6 +23,12 @@ installed with the printed native command; later source changes refresh on the
 following session.
 ```
 
+Plugin components pass through a typed intermediate representation before they
+are rendered. Discovery covers `skills/` and `agents/` plus string or string
+array paths declared in the Claude manifest. Output always uses the canonical
+Codex plugin `skills/` layout; source component directories are not retained as
+inactive duplicates.
+
 The deprecated fallback points at the **cached binary** (a stable path under
 the plugin data dir), not at a versioned plugin script.
 
@@ -120,3 +126,35 @@ only after complete staged bundles are in place.
 Only shared command-hook events and command handlers are portable. MCP stdio,
 HTTP/streamable HTTP and environment references are retained; literal secret
 values and unsupported transports are omitted with a degradation report.
+
+### Plugin skill lowering
+
+- Preserve identity, description, Markdown body, `references/`, `scripts/`,
+  `assets/`, license, compatibility, and safe metadata.
+- Combine Claude `when_to_use` with the target description.
+- Map `disable-model-invocation: true` to
+  `agents/openai.yaml` → `policy.allow_implicit_invocation: false`.
+- Keep Claude-only invocation, arguments, tools, hooks, model/context, UI, and
+  dependency fields in `.agent-porter.json` provenance. They are reported as
+  translated, preserved-only, or unsupported.
+- Preserve dynamic substitutions verbatim and warn; never guess a replacement.
+
+### Claude agent sidecars
+
+Codex plugins do not currently expose an agent component, so Claude agents are
+managed sidecars under `$CODEX_HOME/agents/`. They remain pending until the
+corresponding generated plugin is installed and enabled. Stable names follow
+`claude-<marketplace>-<plugin>-<agent>.toml`; each file has ownership, source,
+porter-version, and render-hash comments, with detailed provenance in
+`agents/.agent-porter-sidecars.json`.
+
+The Markdown body becomes `developer_instructions`. The source description and
+common `low`/`medium`/`high` reasoning effort are mapped. Claude model IDs are
+omitted so the Codex parent/default model is inherited. A clearly read-only
+tool set maps to `sandbox_mode = "read-only"`; other tool limits are appended as
+advisory instructions because Codex has no per-agent tool allowlist.
+
+Writes are atomic and hash-gated. A non-porter file at the stable path is a
+reported conflict and is never overwritten. Sidecars are pruned when either
+the source plugin or generated installed plugin is removed/disabled. `--dry-run`
+reports the same plan without writing or pruning.

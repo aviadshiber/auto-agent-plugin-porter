@@ -2,9 +2,9 @@
 
 **Author a skill once — use it in both Claude Code and OpenAI Codex CLI.**
 
-This marketplace ships two porter plugins that keep your agent skills in sync
-across both CLIs automatically, from a single source of truth, with no duplicate
-authoring:
+This marketplace ships two porter plugins that keep user skills and installed
+plugin components in sync across both CLIs automatically, from a single source
+of truth, with no duplicate authoring:
 
 | Plugin | Install it in… | On session start it… |
 |---|---|---|
@@ -65,6 +65,23 @@ the complete active skill catalog as a percentage of the current model context,
 which the session hook cannot observe. Override the porter target with
 `AGENT_PORTER_CODEX_DESCRIPTION_TARGET_CHARS`.
 
+Installed, enabled plugins are compiled rather than copied. The compiler
+discovers default and manifest-declared skill paths, preserves the portable
+`SKILL.md` core plus progressive-disclosure files, lowers invocation policy to
+the target dialect, and records source-only extensions as compatibility
+provenance. Claude `when_to_use` text is folded into the target description;
+unsupported runtime substitutions are preserved verbatim with a warning.
+
+Claude plugin agents have no Codex plugin-manifest equivalent. For a generated
+Codex plugin they are therefore reported as pending until that plugin is
+installed and enabled through Codex's native flow. The next sync creates owned
+sidecars under `$CODEX_HOME/agents/` named
+`claude-<marketplace>-<plugin>-<agent>.toml`. Read-only restrictions and common
+reasoning effort values are lowered; Claude model IDs are omitted to inherit the
+Codex default, and unsupported tool restrictions remain explicit advisory
+instructions. Sidecars are hash-gated, atomic, non-clobbering, and pruned when
+their source plugin is removed or disabled.
+
 The sync is safe by construction:
 
 - **One-way & generated.** The mirror is a build artifact — never hand-edit it;
@@ -99,7 +116,10 @@ any budget retained for malformed sources; unchanged session starts stay quiet.
 The default pipeline reconciles `skills`, enabled installed `plugins`,
 `user-hooks`, and `user-mcp`. Generated plugins live in a porter-owned local
 marketplace under the target config directory; source registries are never
-modified. Unsupported or malformed items are skipped with a visible report.
+modified. Compatibility reports classify translated, pending, preserved-only,
+conflicted, degraded, and failed components. Unsupported-but-valid metadata
+does not block a plugin; a malformed required component leaves the last valid
+generated bundle in place.
 - Windows: the Rust binary and PowerShell wrappers are cross-platform; the
   Claude hook wiring is verified on macOS/Linux and uses the bash wrapper (Git
   Bash on Windows).

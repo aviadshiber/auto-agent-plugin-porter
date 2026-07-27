@@ -42,6 +42,38 @@ fn read(p: PathBuf) -> String {
     fs::read_to_string(p).unwrap()
 }
 
+fn plugin_components_only(
+    source: Agent,
+    target: Agent,
+    source_dir: &Path,
+    target_dir: &Path,
+) -> SyncOptions {
+    let mut options = opts(source, target, source_dir, target_dir);
+    options.components = Components {
+        skills: false,
+        plugins: true,
+        user_hooks: false,
+        user_mcp: false,
+    };
+    options
+}
+
+fn install_claude_plugin(config: &Path, id: &str, plugin: &Path) {
+    fs::write(
+        config.join("installed_plugins.json"),
+        format!(
+            r#"{{"plugins":{{"{id}":[{{"installPath":"{}"}}]}}}}"#,
+            plugin.display()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        config.join("settings.json"),
+        format!(r#"{{"enabledPlugins":{{"{id}":true}}}}"#),
+    )
+    .unwrap();
+}
+
 fn mirror_frontmatter(path: &Path) -> serde_yaml::Mapping {
     let text = read(path.join("SKILL.md"));
     let (yaml, _) = frontmatter::split(&text).unwrap();
@@ -1479,4 +1511,410 @@ fn cli_reports_native_skip_even_when_quiet() {
         stderr.contains("skipped skill same; native skill found at"),
         "stderr: {stderr}"
     );
+}
+
+#[test]
+fn plugin_skills_use_manifest_paths_and_target_aware_metadata() {
+    let src = tempfile::tempdir().unwrap();
+    let dst = tempfile::tempdir().unwrap();
+    let plugin = src.path().join("demo");
+    fs::create_dir_all(plugin.join(".claude-plugin")).unwrap();
+    fs::create_dir_all(plugin.join("custom-skills/manual/references")).unwrap();
+    fs::write(
+        plugin.join(".claude-plugin/plugin.json"),
+        r#"{"name":"demo","version":"1.0.0","skills":"./custom-skills"}"#,
+    )
+    .unwrap();
+    fs::write(
+        plugin.join("custom-skills/manual/SKILL.md"),
+        "---\nname: manual\ndescription: Base routing.\nwhen_to_use: Use for release checks.\ndisable-model-invocation: true\nuser-invocable: true\nallowed-tools: Read, Bash\nmetadata:\n  ui_color: blue\n---\n# Manual\n\nRead ${CLAUDE_SKILL_DIR}/references/guide.md.\n",
+    )
+    .unwrap();
+    fs::write(
+        plugin.join("custom-skills/manual/references/guide.md"),
+        "progressive detail",
+    )
+    .unwrap();
+    install_claude_plugin(src.path(), "demo@store", &plugin);
+
+    let report = sync(&plugin_components_only(
+        Agent::Claude,
+        Agent::Codex,
+        src.path(),
+        dst.path(),
+    ))
+    .unwrap();
+    let component = &report.components[0];
+    let bundle = dst
+        .path()
+        .join("porter-marketplaces/agent-porter-from-claude/plugins/claude-store-demo");
+    assert!(
+        bundle.is_dir(),
+        "component report: {:?}",
+        report.components[0]
+    );
+    let rendered = read(bundle.join("skills/manual/SKILL.md"));
+    assert!(rendered.contains("description: Base routing. Use for release checks."));
+    assert!(!rendered.contains("when_to_use:"));
+    assert!(!rendered.contains("allowed-tools:"));
+    assert!(!rendered.contains("ui_color:"));
+    assert!(bundle.join("skills/manual/references/guide.md").is_file());
+    assert!(bundle.join("skills/manual/agents/openai.yaml").is_file());
+    assert!(!bundle.join("custom-skills").exists());
+    let provenance = read(bundle.join(".agent-porter.json"));
+    assert!(provenance.contains("\"user-invocable\""));
+    assert!(provenance.contains("\"allowed-tools\""));
+    assert!(provenance.contains("\"metadata.ui_color\""));
+    assert!(component
+        .preserved_only
+        .iter()
+        .any(|message| message.contains("allowed-tools")));
+    assert!(component
+        .degraded
+        .iter()
+        .any(|message| message.contains("runtime substitution")));
+}
+
+#[test]
+fn codex_plugin_skill_policy_lowers_back_to_claude() {
+    let src = tempfile::tempdir().unwrap();
+    let dst = tempfile::tempdir().unwrap();
+    let plugin = src.path().join("demo");
+    fs::create_dir_all(plugin.join(".codex-plugin")).unwrap();
+    fs::create_dir_all(plugin.join("commands/manual/agents")).unwrap();
+    fs::write(
+        plugin.join(".codex-plugin/plugin.json"),
+        r#"{"name":"demo","version":"1.0.0","skills":"./commands"}"#,
+    )
+    .unwrap();
+    fs::write(
+        plugin.join("commands/manual/SKILL.md"),
+        "---\nname: manual\ndescription: Manual Codex workflow\nlicense: MIT\n---\nbody\n",
+    )
+    .unwrap();
+    fs::write(
+        plugin.join("commands/manual/agents/openai.yaml"),
+        "policy:\n  allow_implicit_invocation: false\n",
+    )
+    .unwrap();
+    fs::write(
+        src.path().join("config.toml"),
+        format!(
+            "[plugins.demo]\npath = \"{}\"\nenabled = true\n",
+            plugin.display()
+        ),
+    )
+    .unwrap();
+
+    let report = sync(&plugin_components_only(
+        Agent::Codex,
+        Agent::Claude,
+        src.path(),
+        dst.path(),
+    ))
+    .unwrap();
+    let bundle = dst
+        .path()
+        .join("porter-marketplaces/agent-porter-from-codex/plugins/codex-demo-demo");
+    assert!(
+        bundle.is_dir(),
+        "component report: {:?}",
+        report.components[0]
+    );
+    let rendered = read(bundle.join("skills/manual/SKILL.md"));
+    assert!(rendered.contains("disable-model-invocation: true"));
+    assert!(rendered.contains("license: MIT"));
+    assert!(!bundle.join("skills/manual/agents/openai.yaml").exists());
+    assert!(!bundle.join("commands").exists());
+}
+
+#[test]
+fn claude_plugin_agents_are_pending_then_activated_as_owned_codex_sidecars() {
+    let src = tempfile::tempdir().unwrap();
+    let dst = tempfile::tempdir().unwrap();
+    let plugin = src.path().join("demo");
+    fs::create_dir_all(plugin.join(".claude-plugin")).unwrap();
+    fs::create_dir_all(plugin.join("agents/review")).unwrap();
+    fs::write(
+        plugin.join(".claude-plugin/plugin.json"),
+        r#"{"name":"demo","version":"1.0.0","agents":"./agents"}"#,
+    )
+    .unwrap();
+    fs::write(
+        plugin.join("agents/review/reader.md"),
+        "---\nname: reader\ndescription: Read and report\ntools: Read, Grep, Glob\nmodel: claude-opus-4-1\neffort: high\nmaxTurns: 4\n---\nInspect the requested files.\n",
+    )
+    .unwrap();
+    install_claude_plugin(src.path(), "demo@store", &plugin);
+    let options = plugin_components_only(Agent::Claude, Agent::Codex, src.path(), dst.path());
+
+    let first = sync(&options).unwrap();
+    assert!(
+        first.components[0]
+            .pending
+            .iter()
+            .any(|message| message.contains("claude-store-demo-reader")),
+        "component report: {:?}",
+        first.components[0]
+    );
+    let sidecar = dst.path().join("agents/claude-store-demo-reader.toml");
+    assert!(!sidecar.exists());
+
+    let bundle = dst
+        .path()
+        .join("porter-marketplaces/agent-porter-from-claude/plugins/claude-store-demo");
+    fs::write(
+        dst.path().join("config.toml"),
+        format!(
+            "[plugins.generated]\npath = \"{}\"\nenabled = true\n",
+            bundle.display()
+        ),
+    )
+    .unwrap();
+    let second = sync(&options).unwrap();
+    assert!(sidecar.is_file());
+    let toml = read(sidecar.clone());
+    assert!(toml.contains("name = \"claude-store-demo-reader\""));
+    assert!(toml.contains("sandbox_mode = \"read-only\""));
+    assert!(toml.contains("model_reasoning_effort = \"high\""));
+    assert!(!toml.contains("claude-opus-4-1"));
+    assert!(read(dst.path().join("agents/.agent-porter-sidecars.json")).contains("\"maxTurns\""));
+    assert!(second.components[0]
+        .translated
+        .iter()
+        .any(|message| message.contains("created Codex sidecar")));
+
+    let third = sync(&options).unwrap();
+    assert!(third.components[0]
+        .unchanged
+        .iter()
+        .any(|message| message.contains("reader")));
+}
+
+#[test]
+fn plugin_agent_sidecars_update_prune_and_respect_native_conflicts() {
+    let src = tempfile::tempdir().unwrap();
+    let dst = tempfile::tempdir().unwrap();
+    let plugin = src.path().join("demo");
+    fs::create_dir_all(plugin.join(".claude-plugin")).unwrap();
+    fs::create_dir_all(plugin.join("agents")).unwrap();
+    fs::write(
+        plugin.join(".claude-plugin/plugin.json"),
+        r#"{"name":"demo","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    let agent = plugin.join("agents/writer.md");
+    fs::write(
+        &agent,
+        "---\nname: writer\ndescription: Write carefully\ntools: Read, Write\n---\nOriginal.\n",
+    )
+    .unwrap();
+    install_claude_plugin(src.path(), "demo@store", &plugin);
+    let options = plugin_components_only(Agent::Claude, Agent::Codex, src.path(), dst.path());
+    sync(&options).unwrap();
+    let bundle = dst
+        .path()
+        .join("porter-marketplaces/agent-porter-from-claude/plugins/claude-store-demo");
+    fs::write(
+        dst.path().join("config.toml"),
+        format!(
+            "[plugins.generated]\npath = \"{}\"\nenabled = true\n",
+            bundle.display()
+        ),
+    )
+    .unwrap();
+
+    let sidecar = dst.path().join("agents/claude-store-demo-writer.toml");
+    fs::create_dir_all(sidecar.parent().unwrap()).unwrap();
+    fs::write(&sidecar, "name = \"native\"\n").unwrap();
+    let conflict = sync(&options).unwrap();
+    assert_eq!(read(sidecar.clone()), "name = \"native\"\n");
+    assert!(
+        conflict.components[0]
+            .conflicted
+            .iter()
+            .any(|message| message.contains("left untouched")),
+        "component report: {:?}",
+        conflict.components[0]
+    );
+
+    fs::remove_file(&sidecar).unwrap();
+    sync(&options).unwrap();
+    assert!(read(sidecar.clone()).contains("Original."));
+    fs::write(
+        &agent,
+        "---\nname: writer\ndescription: Write carefully\ntools: Read, Write\n---\nUpdated.\n",
+    )
+    .unwrap();
+    sync(&options).unwrap();
+    assert!(read(sidecar.clone()).contains("Updated."));
+
+    fs::write(&agent, "malformed agent\n").unwrap();
+    let invalid = sync(&options).unwrap();
+    assert!(read(sidecar.clone()).contains("Updated."));
+    assert!(invalid.components[0]
+        .preserved_only
+        .iter()
+        .any(|message| message.contains("retained last valid sidecar")));
+
+    fs::write(
+        src.path().join("settings.json"),
+        r#"{"enabledPlugins":{"demo@store":false}}"#,
+    )
+    .unwrap();
+    sync(&options).unwrap();
+    assert!(!sidecar.exists());
+}
+
+#[test]
+fn dry_run_reports_plugin_agent_activation_without_writing() {
+    let src = tempfile::tempdir().unwrap();
+    let dst = tempfile::tempdir().unwrap();
+    let plugin = src.path().join("demo");
+    fs::create_dir_all(plugin.join(".claude-plugin")).unwrap();
+    fs::create_dir_all(plugin.join("agents")).unwrap();
+    fs::write(
+        plugin.join(".claude-plugin/plugin.json"),
+        r#"{"name":"demo","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    fs::write(
+        plugin.join("agents/reader.md"),
+        "---\nname: reader\ndescription: Read\n---\nBody.\n",
+    )
+    .unwrap();
+    install_claude_plugin(src.path(), "demo@store", &plugin);
+    let mut options = plugin_components_only(Agent::Claude, Agent::Codex, src.path(), dst.path());
+    sync(&options).unwrap();
+    let bundle = dst
+        .path()
+        .join("porter-marketplaces/agent-porter-from-claude/plugins/claude-store-demo");
+    fs::write(
+        dst.path().join("config.toml"),
+        format!(
+            "[plugins.generated]\npath = \"{}\"\nenabled = true\n",
+            bundle.display()
+        ),
+    )
+    .unwrap();
+    options.dry_run = true;
+    let report = sync(&options).unwrap();
+    assert!(
+        report.components[0]
+            .translated
+            .iter()
+            .any(|message| message.contains("created Codex sidecar")),
+        "component report: {:?}",
+        report.components[0]
+    );
+    assert!(!dst
+        .path()
+        .join("agents/claude-store-demo-reader.toml")
+        .exists());
+}
+
+#[test]
+fn malformed_plugin_skill_retains_last_valid_generated_bundle() {
+    let src = tempfile::tempdir().unwrap();
+    let dst = tempfile::tempdir().unwrap();
+    let plugin = src.path().join("demo");
+    fs::create_dir_all(plugin.join(".claude-plugin")).unwrap();
+    fs::create_dir_all(plugin.join("skills/good")).unwrap();
+    fs::write(
+        plugin.join(".claude-plugin/plugin.json"),
+        r#"{"name":"demo","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    let skill = plugin.join("skills/good/SKILL.md");
+    fs::write(
+        &skill,
+        "---\nname: good\ndescription: Valid\n---\nOriginal.\n",
+    )
+    .unwrap();
+    install_claude_plugin(src.path(), "demo@store", &plugin);
+    let options = plugin_components_only(Agent::Claude, Agent::Codex, src.path(), dst.path());
+    let initial = sync(&options).unwrap();
+    let output = dst.path().join(
+        "porter-marketplaces/agent-porter-from-claude/plugins/claude-store-demo/skills/good/SKILL.md",
+    );
+    assert!(
+        output.is_file(),
+        "component report: {:?}",
+        initial.components[0]
+    );
+    let before = read(output.clone());
+
+    fs::write(&skill, "malformed\n").unwrap();
+    let report = sync(&options).unwrap();
+    assert_eq!(read(output), before);
+    assert!(report.components[0]
+        .failed
+        .iter()
+        .any(|message| message.contains("no usable frontmatter")));
+}
+
+#[test]
+fn plugin_component_path_traversal_is_rejected_without_writes() {
+    let src = tempfile::tempdir().unwrap();
+    let dst = tempfile::tempdir().unwrap();
+    let plugin = src.path().join("demo");
+    fs::create_dir_all(plugin.join(".claude-plugin")).unwrap();
+    fs::write(
+        plugin.join(".claude-plugin/plugin.json"),
+        r#"{"name":"demo","version":"1.0.0","skills":"../escape"}"#,
+    )
+    .unwrap();
+    install_claude_plugin(src.path(), "demo@store", &plugin);
+    let report = sync(&plugin_components_only(
+        Agent::Claude,
+        Agent::Codex,
+        src.path(),
+        dst.path(),
+    ))
+    .unwrap();
+    assert!(report.components[0]
+        .failed
+        .iter()
+        .any(|message| message.contains("must stay inside")));
+    assert!(!dst
+        .path()
+        .join("porter-marketplaces/agent-porter-from-claude/plugins/claude-store-demo")
+        .exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn plugin_skill_symlink_is_rejected() {
+    use std::os::unix::fs::symlink;
+
+    let src = tempfile::tempdir().unwrap();
+    let dst = tempfile::tempdir().unwrap();
+    let plugin = src.path().join("demo");
+    let external = src.path().join("external");
+    fs::create_dir_all(plugin.join(".claude-plugin")).unwrap();
+    fs::create_dir_all(plugin.join("skills")).unwrap();
+    fs::create_dir_all(&external).unwrap();
+    fs::write(
+        plugin.join(".claude-plugin/plugin.json"),
+        r#"{"name":"demo","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    fs::write(
+        external.join("SKILL.md"),
+        "---\nname: escaped\ndescription: Escaped\n---\nbody\n",
+    )
+    .unwrap();
+    symlink(&external, plugin.join("skills/escaped")).unwrap();
+    install_claude_plugin(src.path(), "demo@store", &plugin);
+    let report = sync(&plugin_components_only(
+        Agent::Claude,
+        Agent::Codex,
+        src.path(),
+        dst.path(),
+    ))
+    .unwrap();
+    assert!(report.components[0]
+        .failed
+        .iter()
+        .any(|message| message.contains("symlinked skill")));
 }

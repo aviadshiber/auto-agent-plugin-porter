@@ -108,8 +108,17 @@ fn cmd_sync(args: &[String]) -> agent_porter::Result<ExitCode> {
         eprintln!("agent-porter: warning: {action} {pruned}");
     }
     for component in &report.components {
+        for pending in &component.pending {
+            eprintln!("agent-porter: pending: {pending}");
+        }
         for degraded in &component.degraded {
             eprintln!("agent-porter: warning: degraded {degraded}");
+        }
+        for preserved in &component.preserved_only {
+            eprintln!("agent-porter: warning: preserved-only {preserved}");
+        }
+        for conflicted in &component.conflicted {
+            eprintln!("agent-porter: warning: conflicted {conflicted}");
         }
         for failed in &component.failed {
             eprintln!("agent-porter: warning: {failed}");

@@ -22,6 +22,7 @@ pub mod components;
 pub mod frontmatter;
 pub mod hashing;
 pub mod hooks;
+pub mod plugin_components;
 pub mod sync;
 
 /// Identity stamped into every generated skill's `metadata.ported_by`. The

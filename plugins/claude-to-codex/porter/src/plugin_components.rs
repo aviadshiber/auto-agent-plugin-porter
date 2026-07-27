@@ -48,6 +48,8 @@ pub struct SkillComponent {
     pub portable_frontmatter: Mapping,
     pub provenance: BTreeMap<String, JsonValue>,
     pub implicit_allowed: bool,
+    pub plugin_root_entrypoint: bool,
+    pub command_entrypoints: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -69,6 +71,7 @@ pub struct PluginComponentIr {
     pub skills: Vec<SkillComponent>,
     pub agents: Vec<AgentComponent>,
     pub diagnostics: Vec<CompatibilityDiagnostic>,
+    pub missing_declared_components: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -118,10 +121,36 @@ pub fn discover(
         Agent::Codex => ".codex-plugin/plugin.json",
     };
     let mut diagnostics = Vec::new();
-    let skill_roots =
-        component_roots(&plugin_root, manifest, "skills", "skills", &mut diagnostics)?;
+    let mut missing_declared_components = false;
+    let mut skill_roots = component_roots(
+        &plugin_root,
+        manifest,
+        "skills",
+        "skills",
+        &mut diagnostics,
+        &mut missing_declared_components,
+    )?;
+    if source_agent == Agent::Claude
+        && manifest.get("skills").is_none()
+        && plugin_root.join("SKILL.md").is_file()
+    {
+        skill_roots.push(plugin_root.clone());
+        diagnostics.push(diag(
+            &manifest_name,
+            "SKILL.md",
+            CompatibilityClass::Translated,
+            "discovered a legacy plugin-root skill entrypoint and lowered it into the canonical target skills layout",
+        ));
+    }
     let agent_roots = if source_agent == Agent::Claude {
-        component_roots(&plugin_root, manifest, "agents", "agents", &mut diagnostics)?
+        component_roots(
+            &plugin_root,
+            manifest,
+            "agents",
+            "agents",
+            &mut diagnostics,
+            &mut missing_declared_components,
+        )?
     } else {
         Vec::new()
     };
@@ -167,6 +196,7 @@ pub fn discover(
         skills,
         agents,
         diagnostics,
+        missing_declared_components,
     })
 }
 
@@ -176,7 +206,9 @@ fn component_roots(
     field: &str,
     default: &str,
     diagnostics: &mut Vec<CompatibilityDiagnostic>,
+    missing_declared_components: &mut bool,
 ) -> crate::Result<Vec<PathBuf>> {
+    let declared = manifest.get(field).is_some();
     let values = match manifest.get(field) {
         None => vec![default.to_string()],
         Some(JsonValue::String(value)) => vec![value.clone()],
@@ -197,8 +229,9 @@ fn component_roots(
     for raw in values {
         match contained_component_path(plugin_root, &raw) {
             Ok(path) if path.exists() => roots.push(path),
-            Ok(_) if manifest.get(field).is_none() => {}
+            Ok(_) if !declared => {}
             Ok(path) => {
+                *missing_declared_components = true;
                 diagnostics.push(CompatibilityDiagnostic {
                     component: "plugin".into(),
                     field: field.into(),
@@ -313,7 +346,22 @@ fn parse_skill(
     let text = fs::read_to_string(&path)?;
     let (frontmatter_text, body) = frontmatter::split(&text)
         .ok_or_else(|| format!("{} has no usable frontmatter", path.display()))?;
-    let input = frontmatter::parse_mapping(frontmatter_text)?;
+    let plugin_root_entrypoint = dir == plugin_root;
+    let input = match frontmatter::parse_mapping(frontmatter_text) {
+        Ok(input) => input,
+        Err(_) if source_agent == Agent::Claude && plugin_root_entrypoint => {
+            let normalized = normalize_legacy_root_description(frontmatter_text);
+            let input = frontmatter::parse_mapping(&normalized)?;
+            diagnostics.push(diag(
+                path.to_string_lossy().as_ref(),
+                "description",
+                CompatibilityClass::Translated,
+                "normalized a legacy unquoted plugin-root description for strict target parsing",
+            ));
+            input
+        }
+        Err(error) => return Err(error),
+    };
     let name = frontmatter::get_str(&input, "name")
         .ok_or_else(|| format!("{} is missing `name`", path.display()))?;
     let mut description = frontmatter::get_str(&input, "description")
@@ -413,6 +461,50 @@ fn parse_skill(
             "runtime substitution or dynamic injection was preserved verbatim and may not execute on the target",
         ));
     }
+    let command_entrypoints = if plugin_root_entrypoint {
+        discover_command_entrypoints(dir)?
+    } else {
+        Vec::new()
+    };
+    if !command_entrypoints.is_empty() {
+        provenance.insert(
+            "legacy_command_entrypoints".into(),
+            JsonValue::Array(
+                command_entrypoints
+                    .iter()
+                    .cloned()
+                    .map(JsonValue::String)
+                    .collect(),
+            ),
+        );
+        diagnostics.push(diag(
+            &name,
+            "commands",
+            CompatibilityClass::Translated,
+            "preserved legacy Claude command workflows as progressive-disclosure resources of the canonical Codex skill",
+        ));
+        diagnostics.push(diag(
+            &name,
+            "commands.frontmatter",
+            CompatibilityClass::PreservedOnly,
+            "Claude command permissions and invocation metadata are advisory on Codex",
+        ));
+        if command_entrypoints.iter().any(|command| {
+            fs::read_to_string(dir.join("commands").join(format!("{command}.md"))).is_ok_and(
+                |text| {
+                    text.contains("$ARGUMENTS")
+                        || (1..=9).any(|index| text.contains(&format!("${index}")))
+                },
+            )
+        }) {
+            diagnostics.push(diag(
+                &name,
+                "commands.arguments",
+                CompatibilityClass::Unsupported,
+                "Claude command argument placeholders were preserved for runtime interpretation; literal substitution is unavailable on Codex",
+            ));
+        }
+    }
     Ok(SkillComponent {
         name,
         description,
@@ -425,7 +517,53 @@ fn parse_skill(
         portable_frontmatter: portable,
         provenance,
         implicit_allowed,
+        plugin_root_entrypoint,
+        command_entrypoints,
     })
+}
+
+fn normalize_legacy_root_description(frontmatter: &str) -> String {
+    frontmatter
+        .lines()
+        .map(|line| {
+            line.strip_prefix("description:")
+                .map(|value| {
+                    format!(
+                        "description: {}",
+                        serde_json::to_string(value.trim())
+                            .expect("description string serialization cannot fail")
+                    )
+                })
+                .unwrap_or_else(|| line.to_string())
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn discover_command_entrypoints(plugin_root: &Path) -> crate::Result<Vec<String>> {
+    let root = plugin_root.join("commands");
+    let Ok(entries) = fs::read_dir(&root) else {
+        return Ok(Vec::new());
+    };
+    let mut commands = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let ty = entry.file_type()?;
+        if ty.is_symlink() {
+            return Err(format!(
+                "refusing symlinked command component: {}",
+                entry.path().display()
+            )
+            .into());
+        }
+        if ty.is_file() && entry.path().extension().and_then(|ext| ext.to_str()) == Some("md") {
+            if let Some(stem) = entry.path().file_stem().and_then(|stem| stem.to_str()) {
+                commands.push(stem.to_string());
+            }
+        }
+    }
+    commands.sort();
+    Ok(commands)
 }
 
 fn sanitized_metadata(
@@ -551,12 +689,20 @@ fn parse_agent(
                 CompatibilityClass::Translated,
                 "mapped to Codex model_reasoning_effort",
             )),
-            "tools" if read_only => diagnostics.push(diag(
-                &name,
-                key,
-                CompatibilityClass::Translated,
-                "mapped clearly read-only tools to sandbox_mode = read-only",
-            )),
+            "tools" if read_only => {
+                diagnostics.push(diag(
+                    &name,
+                    key,
+                    CompatibilityClass::Translated,
+                    "mapped the filesystem restriction to sandbox_mode = read-only",
+                ));
+                diagnostics.push(diag(
+                    &name,
+                    key,
+                    CompatibilityClass::PreservedOnly,
+                    "Codex has no exact per-agent tool allowlist; retained as advisory instructions",
+                ));
+            }
             "tools" => diagnostics.push(diag(
                 &name,
                 key,
@@ -589,7 +735,7 @@ fn parse_agent(
         provenance,
         reasoning_effort,
         read_only,
-        advisory_tools: if read_only { Vec::new() } else { tools },
+        advisory_tools: tools,
     })
 }
 
@@ -614,6 +760,7 @@ pub fn render_skill(
     skill: &SkillComponent,
     target: Agent,
     porter_version: &str,
+    body_prefix: Option<&str>,
 ) -> crate::Result<(String, Option<String>, JsonValue)> {
     let mut output = skill.portable_frontmatter.clone();
     output.insert(
@@ -630,7 +777,11 @@ pub fn render_skill(
             YamlValue::Bool(true),
         );
     }
-    let skill_md = frontmatter::render(&output, &skill.body)?;
+    let body = match body_prefix {
+        Some(prefix) => format!("{}\n\n{}", prefix.trim_end(), skill.body.trim_start()),
+        None => skill.body.clone(),
+    };
+    let skill_md = frontmatter::render(&output, &body)?;
     let openai_yaml = if target == Agent::Codex && !skill.implicit_allowed {
         Some(frontmatter::build_openai_yaml(
             &skill.name,
@@ -660,9 +811,9 @@ pub fn render_agents(
     for agent in &ir.agents {
         let stable_name = format!(
             "claude-{}-{}-{}",
-            safe_name(marketplace),
-            safe_name(plugin),
-            safe_name(&agent.name)
+            stable_segment(marketplace),
+            stable_segment(plugin),
+            stable_segment(&agent.name)
         );
         if !names.insert(stable_name.clone()) {
             return Err(format!("duplicate canonical agent name {stable_name:?}").into());
@@ -756,10 +907,27 @@ pub fn copy_skill_tree(
     skill: &SkillComponent,
     destination: &Path,
     target: Agent,
+    body_prefix: Option<&str>,
 ) -> crate::Result<JsonValue> {
     fs::create_dir_all(destination)?;
-    copy_tree_filtered(&skill.source_dir, &skill.source_dir, destination, target)?;
-    let (skill_md, openai_yaml, provenance) = render_skill(skill, target, crate::PORTER_VERSION)?;
+    let mut excluded_sensitive_resources = Vec::new();
+    copy_tree_filtered(
+        &skill.source_dir,
+        &skill.source_dir,
+        destination,
+        skill.plugin_root_entrypoint,
+        &mut excluded_sensitive_resources,
+    )?;
+    let (skill_md, openai_yaml, mut provenance) =
+        render_skill(skill, target, crate::PORTER_VERSION, body_prefix)?;
+    if !excluded_sensitive_resources.is_empty() {
+        if let Some(object) = provenance.as_object_mut() {
+            object.insert(
+                "excluded_sensitive_resources".into(),
+                json!(excluded_sensitive_resources),
+            );
+        }
+    }
     fs::write(destination.join("SKILL.md"), skill_md)?;
     let openai_path = destination.join("agents/openai.yaml");
     if let Some(openai_yaml) = openai_yaml {
@@ -775,7 +943,8 @@ fn copy_tree_filtered(
     root: &Path,
     current: &Path,
     destination: &Path,
-    target: Agent,
+    plugin_root_entrypoint: bool,
+    excluded_sensitive_resources: &mut Vec<String>,
 ) -> crate::Result<()> {
     let mut entries = fs::read_dir(current)?.collect::<Result<Vec<_>, _>>()?;
     entries.sort_by_key(|entry| entry.file_name());
@@ -788,11 +957,42 @@ fn copy_tree_filtered(
         }
         let relative = entry.path().strip_prefix(root)?.to_path_buf();
         let slash = relative.to_string_lossy().replace('\\', "/");
+        let top = relative
+            .components()
+            .next()
+            .and_then(|component| component.as_os_str().to_str())
+            .unwrap_or("");
         if slash == "SKILL.md" || slash == ".agent-porter.json" || slash == "agents/openai.yaml" {
             continue;
         }
+        if sensitive_resource_path(&relative) {
+            excluded_sensitive_resources.push(slash);
+            continue;
+        }
+        if plugin_root_entrypoint
+            && matches!(
+                top,
+                ".git"
+                    | ".svn"
+                    | ".hg"
+                    | ".in_use"
+                    | ".claude-plugin"
+                    | ".codex-plugin"
+                    | "agents"
+                    | "hooks"
+                    | "target"
+            )
+        {
+            continue;
+        }
         if ty.is_dir() {
-            copy_tree_filtered(root, &entry.path(), destination, target)?;
+            copy_tree_filtered(
+                root,
+                &entry.path(),
+                destination,
+                plugin_root_entrypoint,
+                excluded_sensitive_resources,
+            )?;
         } else if ty.is_file() {
             let output = destination.join(&relative);
             if let Some(parent) = output.parent() {
@@ -801,8 +1001,29 @@ fn copy_tree_filtered(
             fs::copy(entry.path(), output)?;
         }
     }
-    let _ = target;
     Ok(())
+}
+
+pub fn sensitive_resource_path(relative: &Path) -> bool {
+    let name = relative
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let extension = relative
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    (name == ".env" || (name.starts_with(".env.") && name != ".env.example"))
+        || matches!(
+            extension.as_str(),
+            "pem" | "key" | "p12" | "pfx" | "jks" | "keystore"
+        )
+        || matches!(
+            name.as_str(),
+            "credentials" | "credentials.json" | "secrets.json"
+        )
 }
 
 pub fn component_provenance(ir: &PluginComponentIr) -> JsonValue {
@@ -815,6 +1036,8 @@ pub fn component_provenance(ir: &PluginComponentIr) -> JsonValue {
                 "name": skill.name,
                 "source": skill.source,
                 "source_only_fields": skill.provenance,
+                "plugin_root_entrypoint": skill.plugin_root_entrypoint,
+                "command_entrypoints": skill.command_entrypoints,
             })
         })
         .collect::<Vec<_>>();
@@ -834,6 +1057,7 @@ pub fn component_provenance(ir: &PluginComponentIr) -> JsonValue {
         "skills": skills,
         "agents": agents,
         "diagnostics": ir.diagnostics,
+        "missing_declared_components": ir.missing_declared_components,
     })
 }
 
@@ -871,6 +1095,19 @@ pub fn safe_name(value: &str) -> String {
         "component".into()
     } else {
         collapsed
+    }
+}
+
+/// Keep conventional lowercase-hyphen identifiers readable while making lossy
+/// normalization injective enough for global filenames. Non-canonical source
+/// segments receive a digest of their exact identity, so `foo_bar`, `foo/bar`,
+/// and `foo-bar` cannot silently share one managed output.
+pub fn stable_segment(value: &str) -> String {
+    let safe = safe_name(value);
+    if value == safe {
+        safe
+    } else {
+        format!("{}-{}", safe, &sha256(value.as_bytes())[..12])
     }
 }
 
@@ -969,17 +1206,32 @@ fn secret_like(key: &str, value: &JsonValue) -> bool {
         "api_key",
         "apikey",
         "credential",
+        "authorization",
+        "cookie",
+        "private_key",
+        "privatekey",
+        "access_key",
+        "accesskey",
+        "session",
+        "bearer",
     ]
     .iter()
     .any(|needle| key.contains(needle));
-    sensitive_key
-        && value.as_str().is_some_and(|value| {
-            let trimmed = value.trim();
-            !trimmed.is_empty()
-                && !trimmed.starts_with("${")
-                && !trimmed.starts_with("$env:")
-                && !trimmed.starts_with("env:")
-        })
+    value.as_str().is_some_and(|value| {
+        let trimmed = value.trim();
+        let environment_reference = trimmed.starts_with("${")
+            || trimmed.starts_with("$env:")
+            || trimmed.starts_with("env:");
+        !environment_reference
+            && !trimmed.is_empty()
+            && (sensitive_key
+                || trimmed.to_ascii_lowercase().starts_with("bearer ")
+                || trimmed.contains("-----BEGIN PRIVATE KEY-----")
+                || trimmed.contains("-----BEGIN RSA PRIVATE KEY-----")
+                || (trimmed.starts_with("AKIA")
+                    && trimmed.len() >= 16
+                    && trimmed.bytes().all(|byte| byte.is_ascii_alphanumeric())))
+    })
 }
 
 fn toml_string(value: &str) -> String {
@@ -1004,6 +1256,9 @@ mod tests {
     fn stable_names_are_deterministic_and_namespaced() {
         assert_eq!(safe_name("Acme / Demo"), "acme-demo");
         assert_eq!(safe_name("---"), "component");
+        assert_eq!(stable_segment("acme-demo"), "acme-demo");
+        assert_ne!(stable_segment("foo_bar"), stable_segment("foo-bar"));
+        assert_eq!(stable_segment("foo_bar"), stable_segment("foo_bar"));
     }
 
     #[test]
@@ -1021,6 +1276,13 @@ mod tests {
     #[test]
     fn secret_like_values_are_detected_but_env_references_are_safe() {
         assert!(secret_like("api_token", &json!("literal")));
+        assert!(secret_like("authorization", &json!("Bearer abc123")));
+        assert!(secret_like("metadata", &json!("Bearer abc123")));
+        assert!(secret_like(
+            "material",
+            &json!(["-----BEGIN PRIVATE ", "KEY-----\nabc"].concat())
+        ));
+        assert!(secret_like("access_key", &json!("AKIA1234567890ABCDEF")));
         assert!(!secret_like("api_token", &json!("${TOKEN}")));
         assert!(!secret_like("color", &json!("literal")));
 

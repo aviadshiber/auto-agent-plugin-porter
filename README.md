@@ -71,6 +71,10 @@ discovers default and manifest-declared skill paths, preserves the portable
 the target dialect, and records source-only extensions as compatibility
 provenance. Claude `when_to_use` text is folded into the target description;
 unsupported runtime substitutions are preserved verbatim with a warning.
+Legacy Claude plugins that expose a root `SKILL.md` plus `commands/` are
+normalized into one canonical Codex skill. Command files remain
+progressive-disclosure resources, with Claude argument placeholders interpreted
+from the current request and command permissions reported as advisory.
 
 Claude plugin agents have no Codex plugin-manifest equivalent. For a generated
 Codex plugin they are therefore reported as pending until that plugin is
@@ -80,7 +84,9 @@ sidecars under `$CODEX_HOME/agents/` named
 reasoning effort values are lowered; Claude model IDs are omitted to inherit the
 Codex default, and unsupported tool restrictions remain explicit advisory
 instructions. Sidecars are hash-gated, atomic, non-clobbering, and pruned when
-their source plugin is removed or disabled.
+their source plugin is removed or disabled. Activation requires the exact
+generated marketplace path; sidecar updates and pruning require matching
+ownership-registry provenance, not a forgeable file comment alone.
 
 The sync is safe by construction:
 

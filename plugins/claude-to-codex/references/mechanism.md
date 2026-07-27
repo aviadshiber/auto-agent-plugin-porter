@@ -138,6 +138,13 @@ values and unsupported transports are omitted with a degradation report.
   dependency fields in `.agent-porter.json` provenance. They are reported as
   translated, preserved-only, or unsupported.
 - Preserve dynamic substitutions verbatim and warn; never guess a replacement.
+- A legacy plugin-root `SKILL.md` is lowered into `skills/<name>/SKILL.md`.
+  Root `commands/*.md` files become progressive-disclosure resources of that
+  skill instead of inactive top-level command components. `$ARGUMENTS` and
+  positional placeholders refer to the current request; command tool
+  frontmatter is advisory and reported as such.
+- Secret-like metadata and resource files (`.env`, private keys, credential
+  stores) are excluded with a degradation report.
 
 ### Claude agent sidecars
 
@@ -148,13 +155,26 @@ corresponding generated plugin is installed and enabled. Stable names follow
 porter-version, and render-hash comments, with detailed provenance in
 `agents/.agent-porter-sidecars.json`.
 
+The printed Codex command first registers the generated local marketplace and
+then installs the plugin:
+
+```bash
+codex plugin marketplace add "<generated-marketplace>" &&
+  codex plugin add <plugin>@agent-porter-from-claude
+```
+
 The Markdown body becomes `developer_instructions`. The source description and
 common `low`/`medium`/`high` reasoning effort are mapped. Claude model IDs are
 omitted so the Codex parent/default model is inherited. A clearly read-only
 tool set maps to `sandbox_mode = "read-only"`; other tool limits are appended as
 advisory instructions because Codex has no per-agent tool allowlist.
 
-Writes are atomic and hash-gated. A non-porter file at the stable path is a
-reported conflict and is never overwritten. Sidecars are pruned when either
-the source plugin or generated installed plugin is removed/disabled. `--dry-run`
-reports the same plan without writing or pruning.
+Writes are atomic and hash-gated. Ownership requires both the TOML marker and a
+matching registry record; marker-only files, symlinked agent roots, and
+canonical-name conflicts are rejected. Conflicting agents are omitted from
+root-skill delegation maps so the workflow cannot invoke an unrelated native
+agent. Before updating an active plugin, the porter snapshots its sidecars and
+retains the previous bundle; any sidecar write failure restores both and keeps
+the previous catalog entry. Sidecars are pruned when either the source plugin
+or generated installed plugin is removed/disabled. `--dry-run` reports the
+same plan without writing or pruning.

@@ -85,6 +85,9 @@ provenance obvious.
 - Records target-specific and unknown fields in `.agent-porter.json`
   provenance, with translated, preserved-only, unsupported, conflicted,
   pending, and failed compatibility reporting.
+- Excludes literal secret-like metadata and credential resource files instead
+  of duplicating them into the generated marketplace; environment references
+  remain portable.
 - Codex plugins have no documented bundled-agent component to lower in this
   direction. Shared command hooks and safe MCP subsets continue through the
   existing component compiler.

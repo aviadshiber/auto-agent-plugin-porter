@@ -64,13 +64,21 @@ scripts, assets, license, compatibility, and safe metadata are preserved;
 Claude-only invocation and tool fields are retained in provenance and reported
 when Codex cannot enforce them.
 
+Legacy plugins with a root `SKILL.md` and `commands/` are lowered into one
+canonical Codex skill. The command files remain progressive-disclosure
+resources; Claude argument placeholders are interpreted from the current user
+request, while command tool restrictions remain advisory. Secret-like metadata,
+`.env` files, private keys, and credential stores are excluded with warnings.
+
 Claude plugin agents are initially **pending**. Install and enable the generated
 Codex plugin using the command printed by the porter; only then does a later
 sync create owned TOML sidecars under `$CODEX_HOME/agents/`. The sidecars use
 stable `claude-<marketplace>-<plugin>-<agent>` names, inherit Codex's model,
 translate common reasoning effort and clearly read-only restrictions, and keep
 other tool limits as explicit advisory instructions. Disabling or removing the
-source/generated plugin prunes the sidecars.
+source/generated plugin prunes the sidecars. Activation requires the exact
+generated marketplace path, and updates/pruning require matching sidecar
+registry provenance; a marker comment alone never establishes ownership.
 
 The sync is one-way (Claude → Codex), **hash-gated** (only effective generated
 changes are rewritten), **loop-safe** (mirrors carry a

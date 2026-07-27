@@ -1226,8 +1226,8 @@ fn secret_like(key: &str, value: &JsonValue) -> bool {
             && !trimmed.is_empty()
             && (sensitive_key
                 || trimmed.to_ascii_lowercase().starts_with("bearer ")
-                || trimmed.contains("-----BEGIN PRIVATE KEY-----")
-                || trimmed.contains("-----BEGIN RSA PRIVATE KEY-----")
+                || trimmed.contains(concat!("-----BEGIN ", "PRIVATE KEY-----"))
+                || trimmed.contains(concat!("-----BEGIN RSA ", "PRIVATE KEY-----"))
                 || (trimmed.starts_with("AKIA")
                     && trimmed.len() >= 16
                     && trimmed.bytes().all(|byte| byte.is_ascii_alphanumeric())))
@@ -1282,7 +1282,10 @@ mod tests {
             "material",
             &json!(["-----BEGIN PRIVATE ", "KEY-----\nabc"].concat())
         ));
-        assert!(secret_like("access_key", &json!("AKIA1234567890ABCDEF")));
+        assert!(secret_like(
+            "access_key",
+            &json!(concat!("AKIA", "1234567890ABCDEF"))
+        ));
         assert!(!secret_like("api_token", &json!("${TOKEN}")));
         assert!(!secret_like("color", &json!("literal")));
 

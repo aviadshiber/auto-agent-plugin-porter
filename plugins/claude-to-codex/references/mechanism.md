@@ -165,15 +165,48 @@ codex plugin marketplace add "<generated-marketplace>" &&
 
 The Markdown body becomes `developer_instructions`. The source description and
 common `low`/`medium`/`high` reasoning effort are mapped. Claude model IDs are
-omitted so the Codex parent/default model is inherited. A clearly read-only
-tool set maps to `sandbox_mode = "read-only"`; other tool limits are appended as
-advisory instructions because Codex has no per-agent tool allowlist.
+omitted so the Codex parent/default model is inherited. Claude `tools`
+allowlists and `disallowedTools` denylists map to Codex controls where the
+target can preserve their enforcement strength:
+
+- read-only built-ins (`Read`, `Grep`, `Glob`, `LSP`, and optional web tools)
+  map to `sandbox_mode = "read-only"`;
+- an omitted or denied `WebSearch` maps to `web_search = "disabled"`. A
+  `WebFetch`-only source policy is narrowed because Codex does not expose fetch
+  separately from search;
+- omission or bare denial of `Agent`/`Task` maps to
+  `[agents] enabled = false`; scoped rules such as `Agent(worker)` keep the
+  capability enabled and remain advisory because Codex cannot express the
+  narrower agent-type scope;
+- `mcp__<server>__<tool>` entries map to agent-scoped
+  `[mcp_servers.<server>] enabled_tools` or `disabled_tools` only when the source
+  plugin bundles a safe standalone stdio or HTTP definition. A source
+  `mcp__<server>__*` allow means all tools on that server and therefore emits no
+  literal `"*"` entry. Environment references are forwarded without copying
+  values; literal credentials (including command arguments, headers, and
+  encoded URL query keys), unsupported transports, symlinked configuration,
+  dynamic or relative launch paths, and unbundled/global servers remain
+  advisory with their rejection reason.
+
+Codex custom agents inherit parent `mcp_servers` when the sidecar omits them and
+there is no supported per-agent operation that clears all unlisted servers.
+Per-server controls are therefore useful narrowing but never proof that the
+complete Claude MCP allowlist is enforced. Codex also has no generic per-agent
+allowlist for remaining built-in tool names. Every unrepresentable distinction
+is retained in provenance and appended to the developer instructions as a
+binding compatibility advisory. A parent turn's live permission overrides can
+supersede custom-agent sandbox defaults.
 
 Writes are atomic and hash-gated. Ownership requires both the TOML marker and a
 matching registry record; marker-only files, symlinked agent roots, and
 canonical-name conflicts are rejected. Conflicting agents are omitted from
 root-skill delegation maps so the workflow cannot invoke an unrelated native
-agent. Before updating an active plugin, the porter snapshots its sidecars and
+agent. Codex discovers custom agents at session startup, so a sidecar first
+created by the session-start hook becomes callable in the next session. Root
+skill portability notes make that restart boundary explicit. They also direct
+preserved command scripts that write through `CLAUDE_HOME` to a writable
+target-owned temporary path, preventing a Codex run from falling back to
+`~/.claude`. Before updating an active plugin, the porter snapshots its sidecars and
 retains the previous bundle; any sidecar write failure restores both and keeps
 the previous catalog entry. Sidecars are pruned when either the source plugin
 or generated installed plugin is removed/disabled. `--dry-run` reports the

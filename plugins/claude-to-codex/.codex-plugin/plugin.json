@@ -1,6 +1,6 @@
 {
   "name": "claude-to-codex",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Run INSIDE OpenAI Codex CLI: mirror Claude skills and compile enabled plugin skills and Claude agents into target-native Codex bundles plus gated managed sidecars, with native review and visible compatibility reports. Requires the Rust toolchain.",
   "skills": "./skills/",
   "keywords": [

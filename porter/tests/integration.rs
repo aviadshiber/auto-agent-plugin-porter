@@ -1594,12 +1594,12 @@ fn codex_plugin_skill_policy_lowers_back_to_claude() {
     .unwrap();
     fs::write(
         plugin.join("commands/manual/SKILL.md"),
-        "---\nname: manual\ndescription: Manual Codex workflow\nlicense: MIT\n---\nbody\n",
+        "---\nname: manual\ndescription: Manual Codex workflow\nlicense: MIT\nallowed-tools: Read, mcp__docs__search\n---\nbody\n",
     )
     .unwrap();
     fs::write(
         plugin.join("commands/manual/agents/openai.yaml"),
-        "policy:\n  allow_implicit_invocation: false\n",
+        "interface:\n  display_name: Manual workflow\ndependencies:\n  tools:\n    - type: mcp\n      value: docs\n      description: Documentation server\npolicy:\n  allow_implicit_invocation: false\n",
     )
     .unwrap();
     fs::write(
@@ -1629,8 +1629,21 @@ fn codex_plugin_skill_policy_lowers_back_to_claude() {
     let rendered = read(bundle.join("skills/manual/SKILL.md"));
     assert!(rendered.contains("disable-model-invocation: true"));
     assert!(rendered.contains("license: MIT"));
+    assert!(rendered.contains("allowed-tools: Read, mcp__docs__search"));
     assert!(!bundle.join("skills/manual/agents/openai.yaml").exists());
     assert!(!bundle.join("commands").exists());
+    let provenance = read(bundle.join(".agent-porter.json"));
+    assert!(provenance.contains("agents/openai.yaml.interface"));
+    assert!(provenance.contains("agents/openai.yaml.dependencies"));
+    assert!(provenance.contains("Documentation server"));
+    assert!(report.components[0]
+        .translated
+        .iter()
+        .any(|message| message.contains("allowed-tools")));
+    assert!(report.components[0]
+        .preserved_only
+        .iter()
+        .any(|message| message.contains("agents/openai.yaml.dependencies")));
 }
 
 #[test]
@@ -1681,7 +1694,10 @@ fn claude_plugin_agents_are_pending_then_activated_as_owned_codex_sidecars() {
     let toml = read(sidecar.clone());
     assert!(toml.contains("name = \"claude-store-demo-reader\""));
     assert!(toml.contains("sandbox_mode = \"read-only\""));
-    assert!(toml.contains("source Claude agent restricts tools to: Read, Grep, Glob"));
+    assert!(toml.contains("web_search = \"disabled\""));
+    assert!(toml.contains("[agents]\nenabled = false"));
+    assert!(toml.contains("source Claude agent allows only: Read, Grep, Glob"));
+    assert!(toml.contains("Codex equivalents were applied where exact controls exist"));
     assert!(toml.contains("model_reasoning_effort = \"high\""));
     assert!(!toml.contains("claude-opus-4-1"));
     assert!(read(dst.path().join("agents/.agent-porter-sidecars.json")).contains("\"maxTurns\""));
@@ -1695,6 +1711,209 @@ fn claude_plugin_agents_are_pending_then_activated_as_owned_codex_sidecars() {
         .unchanged
         .iter()
         .any(|message| message.contains("reader")));
+}
+
+#[test]
+fn claude_agent_tools_map_codex_controls_and_safe_bundled_mcp_allowlists() {
+    let src = tempfile::tempdir().unwrap();
+    let dst = tempfile::tempdir().unwrap();
+    let plugin = src.path().join("demo");
+    fs::create_dir_all(plugin.join(".claude-plugin")).unwrap();
+    fs::create_dir_all(plugin.join("agents")).unwrap();
+    fs::write(
+        plugin.join(".claude-plugin/plugin.json"),
+        r#"{
+          "name":"demo",
+          "version":"1.0.0",
+          "mcpServers":{
+            "docs":{
+              "command":"docs-server",
+              "args":["--mode","read"],
+              "env":{"MODE":"readonly","DOCS_TOKEN":"${DOCS_TOKEN}"}
+            },
+            "unsafe":{
+              "command":"unsafe-server",
+              "env":{"API_TOKEN":"literal-secret"}
+            },
+            "unsafeArgs":{
+              "command":"unsafe-server",
+              "args":["--api-key","literal-secret"]
+            }
+          }
+        }"#,
+    )
+    .unwrap();
+    fs::write(
+        plugin.join("agents/restricted.md"),
+        "---\nname: restricted\ndescription: Restricted reviewer\ntools: Read, Grep, LSP, mcp__docs__search, mcp__docs__lookup\n---\nReview docs.\n",
+    )
+    .unwrap();
+    fs::write(
+        plugin.join("agents/global.md"),
+        "---\nname: global\ndescription: Global MCP reviewer\ntools: Read, mcp__global__lookup\n---\nReview globally.\n",
+    )
+    .unwrap();
+    fs::write(
+        plugin.join("agents/unsafe.md"),
+        "---\nname: unsafe\ndescription: Unsafe MCP reviewer\ntools: Read, mcp__unsafe__lookup\n---\nReview unsafely.\n",
+    )
+    .unwrap();
+    fs::write(
+        plugin.join("agents/unsafe-args.md"),
+        "---\nname: unsafe-args\ndescription: Unsafe argument reviewer\ntools: Read, mcp__unsafeArgs__lookup\n---\nReview unsafely.\n",
+    )
+    .unwrap();
+    fs::write(
+        plugin.join("agents/permissive.md"),
+        "---\nname: permissive\ndescription: Permissive reviewer\ntools: Read, WebSearch, Agent, mcp__docs__*\n---\nReview broadly.\n",
+    )
+    .unwrap();
+    fs::write(
+        plugin.join("agents/scoped.md"),
+        "---\nname: scoped\ndescription: Scoped reviewer\ntools: Read, WebSearch, WebFetch(domain:example.com), Agent(worker)\n---\nReview within scope.\n",
+    )
+    .unwrap();
+    fs::write(
+        plugin.join("agents/denied.md"),
+        "---\nname: denied\ndescription: Denied reviewer\ntools: Read, WebSearch, Agent\ndisallowedTools: WebSearch, Agent\n---\nReview without web or delegation.\n",
+    )
+    .unwrap();
+    fs::write(
+        plugin.join("agents/mcp-denied.md"),
+        "---\nname: mcp-denied\ndescription: MCP deny reviewer\ndisallowedTools: mcp__docs__delete\n---\nReview without deletion.\n",
+    )
+    .unwrap();
+    fs::write(
+        plugin.join("agents/no-policy.md"),
+        "---\nname: no-policy\ndescription: Inherited policy reviewer\n---\nReview with inherited defaults.\n",
+    )
+    .unwrap();
+    fs::write(
+        plugin.join("agents/empty-policy.md"),
+        "---\nname: empty-policy\ndescription: Empty policy reviewer\ntools: []\n---\nReview without tools.\n",
+    )
+    .unwrap();
+    fs::write(
+        plugin.join("agents/fetch-only.md"),
+        "---\nname: fetch-only\ndescription: Fetch-only reviewer\ntools: Read, WebFetch(domain:example.com)\n---\nFetch only from the allowed domain.\n",
+    )
+    .unwrap();
+    install_claude_plugin(src.path(), "demo@store", &plugin);
+    let options = plugin_components_only(Agent::Claude, Agent::Codex, src.path(), dst.path());
+    let first = sync(&options).unwrap();
+    let bundle = dst
+        .path()
+        .join("porter-marketplaces/agent-porter-from-claude/plugins/claude-store-demo");
+    fs::write(
+        dst.path().join("config.toml"),
+        format!(
+            "[plugins.generated]\npath = \"{}\"\nenabled = true\n",
+            bundle.display()
+        ),
+    )
+    .unwrap();
+    let second = sync(&options).unwrap();
+
+    let restricted = read(dst.path().join("agents/claude-store-demo-restricted.toml"));
+    assert!(restricted.contains("sandbox_mode = \"read-only\""));
+    assert!(restricted.contains("web_search = \"disabled\""));
+    assert!(restricted.contains("[agents]\nenabled = false"));
+    assert!(restricted.contains("[mcp_servers.\"docs\"]"));
+    assert!(restricted.contains("command = \"docs-server\""));
+    assert!(restricted.contains("args = [\"--mode\", \"read\"]"));
+    assert!(restricted.contains("\"MODE\" = \"readonly\""));
+    assert!(restricted.contains("env_vars = [\"DOCS_TOKEN\"]"));
+    assert!(restricted.contains("enabled_tools = [\"lookup\", \"search\"]"));
+    let restricted_toml: toml::Value = toml::from_str(&restricted).unwrap();
+    assert_eq!(
+        restricted_toml["mcp_servers"]["docs"]["enabled_tools"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(restricted.contains("inherit parent MCP servers"));
+
+    let global = read(dst.path().join("agents/claude-store-demo-global.toml"));
+    assert!(!global.contains("[mcp_servers."));
+    assert!(global.contains("mcp__global__lookup"));
+    let unsafe_agent = read(dst.path().join("agents/claude-store-demo-unsafe.toml"));
+    assert!(!unsafe_agent.contains("[mcp_servers."));
+    assert!(!unsafe_agent.contains("literal-secret"));
+    let unsafe_args = read(dst.path().join("agents/claude-store-demo-unsafe-args.toml"));
+    assert!(!unsafe_args.contains("[mcp_servers."));
+    assert!(!unsafe_args.contains("literal-secret"));
+
+    let permissive = read(dst.path().join("agents/claude-store-demo-permissive.toml"));
+    let permissive_toml: toml::Value = toml::from_str(&permissive).unwrap();
+    assert!(permissive_toml.get("web_search").is_none());
+    assert!(permissive_toml.get("agents").is_none());
+    assert!(permissive_toml.get("sandbox_mode").is_none());
+    assert!(permissive_toml["mcp_servers"]["docs"]
+        .get("enabled_tools")
+        .is_none());
+
+    let scoped = read(dst.path().join("agents/claude-store-demo-scoped.toml"));
+    let scoped_toml: toml::Value = toml::from_str(&scoped).unwrap();
+    assert!(scoped_toml.get("web_search").is_none());
+    assert!(scoped_toml.get("agents").is_none());
+    assert!(scoped.contains("WebFetch(domain:example.com)"));
+    assert!(scoped.contains("Agent(worker)"));
+
+    let denied = read(dst.path().join("agents/claude-store-demo-denied.toml"));
+    let denied_toml: toml::Value = toml::from_str(&denied).unwrap();
+    assert_eq!(denied_toml["web_search"].as_str(), Some("disabled"));
+    assert_eq!(denied_toml["agents"]["enabled"].as_bool(), Some(false));
+    assert_eq!(denied_toml["sandbox_mode"].as_str(), Some("read-only"));
+    assert!(denied.contains("The source Claude agent denies: WebSearch, Agent"));
+
+    let mcp_denied = read(dst.path().join("agents/claude-store-demo-mcp-denied.toml"));
+    let mcp_denied_toml: toml::Value = toml::from_str(&mcp_denied).unwrap();
+    assert_eq!(
+        mcp_denied_toml["mcp_servers"]["docs"]["disabled_tools"][0].as_str(),
+        Some("delete")
+    );
+
+    let no_policy = read(dst.path().join("agents/claude-store-demo-no-policy.toml"));
+    let no_policy_toml: toml::Value = toml::from_str(&no_policy).unwrap();
+    assert!(no_policy_toml.get("sandbox_mode").is_none());
+    assert!(no_policy_toml.get("web_search").is_none());
+    assert!(no_policy_toml.get("agents").is_none());
+    assert!(!no_policy.contains("Compatibility advisory"));
+
+    let empty_policy = read(
+        dst.path()
+            .join("agents/claude-store-demo-empty-policy.toml"),
+    );
+    let empty_policy_toml: toml::Value = toml::from_str(&empty_policy).unwrap();
+    assert_eq!(
+        empty_policy_toml["sandbox_mode"].as_str(),
+        Some("read-only")
+    );
+    assert_eq!(empty_policy_toml["web_search"].as_str(), Some("disabled"));
+    assert_eq!(
+        empty_policy_toml["agents"]["enabled"].as_bool(),
+        Some(false)
+    );
+    assert!(empty_policy.contains("empty tool allowlist"));
+
+    let fetch_only = read(dst.path().join("agents/claude-store-demo-fetch-only.toml"));
+    let fetch_only_toml: toml::Value = toml::from_str(&fetch_only).unwrap();
+    assert_eq!(fetch_only_toml["web_search"].as_str(), Some("disabled"));
+    assert!(fetch_only.contains("WebFetch(domain:example.com)"));
+
+    assert!(first.components[0]
+        .pending
+        .iter()
+        .any(|message| message.contains("restricted")));
+    assert!(second.components[0]
+        .preserved_only
+        .iter()
+        .any(|message| message.contains("parent MCP servers")));
+    assert!(second.components[0]
+        .preserved_only
+        .iter()
+        .any(|message| message.contains("literal credential")));
 }
 
 #[test]
@@ -2298,6 +2517,8 @@ fn claude_plugin_root_skill_and_commands_lower_into_runnable_codex_layout() {
     assert!(rendered.contains("parallel `spawn_agent` calls"));
     assert!(rendered.contains("`$ARGUMENTS` and `$1`…`$9`"));
     assert!(rendered.contains("not the generated plugin root"));
+    assert!(rendered.contains("point `CLAUDE_HOME` at a writable target-owned path"));
+    assert!(rendered.contains("Newly created sidecars become discoverable"));
     assert!(rendered.contains(
         "`correctness-reviewer` → `claude-deeperdive-review-ensemble-correctness-reviewer`"
     ));

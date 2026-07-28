@@ -74,11 +74,23 @@ Claude plugin agents are initially **pending**. Install and enable the generated
 Codex plugin using the command printed by the porter; only then does a later
 sync create owned TOML sidecars under `$CODEX_HOME/agents/`. The sidecars use
 stable `claude-<marketplace>-<plugin>-<agent>` names, inherit Codex's model,
-translate common reasoning effort and clearly read-only restrictions, and keep
-other tool limits as explicit advisory instructions. Disabling or removing the
-source/generated plugin prunes the sidecars. Activation requires the exact
-generated marketplace path, and updates/pruning require matching sidecar
-registry provenance; a marker comment alone never establishes ownership.
+translate common reasoning effort, and apply available Codex tool-policy
+equivalents from Claude `tools` and `disallowedTools`: read-only sandboxing,
+web-search and recursive-subagent disabling, plus MCP
+`enabled_tools`/`disabled_tools` when the source plugin bundles a safe
+standalone server definition. Scoped rules stay advisory when Codex cannot
+express their scope. Codex custom agents inherit parent MCP servers and cannot
+clear unlisted servers, so complete MCP isolation is never reported as
+enforced. Parent live permission overrides can supersede sidecar defaults.
+Remaining distinctions stay explicit binding instructions and provenance.
+Disabling or removing the source/generated plugin prunes the sidecars.
+Activation requires the exact generated marketplace path, and updates/pruning
+require matching sidecar registry provenance; a marker comment alone never
+establishes ownership. Codex discovers custom-agent roles at session startup,
+so sidecars created during the current session become callable after one
+restart. Portability notes also require preserved scripts that write through
+`CLAUDE_HOME` to use a writable target-owned temporary path instead of
+`~/.claude`.
 
 The sync is one-way (Claude → Codex), **hash-gated** (only effective generated
 changes are rewritten), **loop-safe** (mirrors carry a

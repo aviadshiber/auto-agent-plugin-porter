@@ -57,6 +57,8 @@ provenance obvious.
 |---|---|---|
 | identity | `name`, `description` | `name` (prefixed), `description` |
 | auto-invocation off | `agents/openai.yaml` → `policy.allow_implicit_invocation: false` (or `disable-model-invocation: true`) | `disable-model-invocation: true` |
+| portable `allowed-tools` | preserved when present | preserved as `allowed-tools` |
+| `agents/openai.yaml` UI/tool dependencies | target-specific | retained in `.agent-porter.json` provenance; not misrepresented as a Claude allowlist |
 | body + `references/` etc. | copied verbatim | copied verbatim |
 
 ## Troubleshooting
@@ -90,4 +92,5 @@ provenance obvious.
   remain portable.
 - Codex plugins have no documented bundled-agent component to lower in this
   direction. Shared command hooks and safe MCP subsets continue through the
-  existing component compiler.
+  existing component compiler; the skill/agent IR does not redundantly parse
+  Claude-agent MCP declarations during Codex → Claude conversion.

@@ -8,6 +8,7 @@
 
 use crate::agent::Agent;
 use crate::frontmatter;
+use crate::model_mapping::{ModelMappingDecision, ModelMappings, ModelResolution};
 use serde::Serialize;
 use serde_json::{json, Map as JsonMap, Value as JsonValue};
 use serde_yaml::{Mapping, Value as YamlValue};
@@ -60,6 +61,8 @@ pub struct AgentComponent {
     pub source_file: PathBuf,
     pub source: ComponentSource,
     pub provenance: BTreeMap<String, JsonValue>,
+    pub model: Option<String>,
+    pub model_mapping: Option<ModelMappingDecision>,
     pub reasoning_effort: Option<String>,
     pub read_only: bool,
     pub disable_web_search: bool,
@@ -128,6 +131,7 @@ pub fn discover(
     plugin_root: &Path,
     source_agent: Agent,
     manifest: &JsonValue,
+    model_mappings: &ModelMappings,
 ) -> crate::Result<PluginComponentIr> {
     let plugin_root = fs::canonicalize(plugin_root)?;
     let manifest_name = manifest
@@ -210,6 +214,7 @@ pub fn discover(
                 &file,
                 manifest_rel,
                 &bundled_mcp_servers,
+                model_mappings,
                 &mut diagnostics,
             )?);
         }
@@ -813,6 +818,7 @@ fn parse_agent(
     file: &Path,
     manifest_path: &str,
     bundled_mcp_servers: &BTreeMap<String, JsonValue>,
+    model_mappings: &ModelMappings,
     diagnostics: &mut Vec<CompatibilityDiagnostic>,
 ) -> crate::Result<AgentComponent> {
     let text = fs::read_to_string(file)?;
@@ -883,6 +889,47 @@ fn parse_agent(
                 || frontmatter::get_str(&input, "reasoning_effort").as_deref() == Some(**value)
         })
         .map(|value| (*value).to_string());
+    let source_model = frontmatter::get_str(&input, "model");
+    let (model, model_mapping) = match source_model.as_deref() {
+        Some(source_model) => match model_mappings.resolve(Agent::Claude, source_model) {
+            ModelResolution::Mapped(decision) => {
+                diagnostics.push(diag(
+                    &name,
+                    "model",
+                    CompatibilityClass::Translated,
+                    &format!(
+                        "mapped Claude model {} to Codex model {} using the {} capability tier ({:?} mapping)",
+                        decision.source_model,
+                        decision.target_model,
+                        decision.capability_tier.as_deref().unwrap_or("unspecified"),
+                        decision.origin,
+                    ),
+                ));
+                (Some(decision.target_model.clone()), Some(decision))
+            }
+            ModelResolution::Inherit => {
+                diagnostics.push(diag(
+                    &name,
+                    "model",
+                    CompatibilityClass::Translated,
+                    "preserved Claude model inheritance by omitting an explicit Codex model",
+                ));
+                (None, None)
+            }
+            ModelResolution::Unmapped => {
+                diagnostics.push(diag(
+                    &name,
+                    "model",
+                    CompatibilityClass::Unsupported,
+                    &format!(
+                        "no Claude→Codex mapping exists for {source_model}; the Codex parent/default model is inherited"
+                    ),
+                ));
+                (None, None)
+            }
+        },
+        None => (None, None),
+    };
     let tool_diagnostics_key = if input.get("tools").is_some() {
         "tools"
     } else if input.get("disallowedTools").is_some() {
@@ -999,12 +1046,7 @@ fn parse_agent(
                     "Codex has no generic per-agent allowlist for built-in tool names; unrepresentable distinctions were retained as advisory instructions",
                 ));
             }
-            "model" => diagnostics.push(diag(
-                &name,
-                key,
-                CompatibilityClass::Unsupported,
-                "Claude model identifier omitted so the Codex parent/default model is inherited",
-            )),
+            "model" => {}
             _ => diagnostics.push(diag(
                 &name,
                 key,
@@ -1023,6 +1065,8 @@ fn parse_agent(
             source_path: relative_slash(plugin_root, file)?,
         },
         provenance,
+        model,
+        model_mapping,
         reasoning_effort,
         read_only,
         disable_web_search,
@@ -1624,6 +1668,7 @@ pub fn render_agents(
             agent.disable_web_search,
             agent.disable_subagents,
             &agent.mcp_tool_policies,
+            agent.model.as_deref(),
             agent.reasoning_effort.as_deref(),
             marketplace,
             plugin,
@@ -1640,6 +1685,7 @@ pub fn render_agents(
             agent.disable_web_search,
             agent.disable_subagents,
             &agent.mcp_tool_policies,
+            agent.model.as_deref(),
             agent.reasoning_effort.as_deref(),
             marketplace,
             plugin,
@@ -1647,13 +1693,20 @@ pub fn render_agents(
             &agent.source.source_path,
             &render_hash,
         );
+        let mut provenance = agent.provenance.clone();
+        if let Some(mapping) = &agent.model_mapping {
+            provenance.insert(
+                "porter.model_mapping".into(),
+                serde_json::to_value(mapping)?,
+            );
+        }
         rendered.push(RenderedAgent {
             stable_name,
             source_name: agent.name.clone(),
             source_path: agent.source.source_path.clone(),
             render_hash,
             toml,
-            provenance: agent.provenance.clone(),
+            provenance,
         });
     }
     Ok(rendered)
@@ -1668,6 +1721,7 @@ fn render_agent_toml(
     disable_web_search: bool,
     disable_subagents: bool,
     mcp_tool_policies: &[AgentMcpToolPolicy],
+    model: Option<&str>,
     reasoning_effort: Option<&str>,
     marketplace: &str,
     plugin: &str,
@@ -1693,6 +1747,9 @@ fn render_agent_toml(
     }
     if disable_web_search {
         output.push_str("web_search = \"disabled\"\n");
+    }
+    if let Some(model) = model {
+        output.push_str(&format!("model = {}\n", toml_string(model)));
     }
     if let Some(effort) = reasoning_effort {
         output.push_str(&format!(
@@ -1874,6 +1931,7 @@ pub fn component_provenance(ir: &PluginComponentIr) -> JsonValue {
                 "name": agent.name,
                 "source": agent.source,
                 "source_only_fields": agent.provenance,
+                "model_mapping": agent.model_mapping,
             })
         })
         .collect::<Vec<_>>();
@@ -2137,10 +2195,12 @@ mod tests {
         )
         .unwrap();
         fs::write(plugin.path().join(".mcp.json"), "{ malformed").unwrap();
+        let mappings = ModelMappings::builtin().unwrap();
         let ir = discover(
             plugin.path(),
             Agent::Codex,
             &json!({"name": "demo", "skills": "./skills"}),
+            &mappings,
         )
         .unwrap();
         assert_eq!(ir.skills.len(), 1);

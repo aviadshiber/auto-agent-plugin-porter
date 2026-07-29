@@ -26,7 +26,7 @@ function Get-PorterBin([string]$pluginRoot) {
 
     function Script:Get-SrcHash {
         $files = @()
-        foreach ($f in @('Cargo.toml', 'Cargo.lock')) {
+        foreach ($f in @('Cargo.toml', 'Cargo.lock', 'default-model-mappings.json')) {
             $p = Join-Path $crateDir $f
             if (Test-Path $p) { $files += $p }
         }
@@ -46,8 +46,8 @@ function Get-PorterBin([string]$pluginRoot) {
 
     # Staleness decision — the stored CONTENT HASH is authoritative, never
     # mtime (which can move backward on cache-restore/reinstall/downgrade and
-    # would then keep a stale binary). The crate is a small fixed fileset, so
-    # hashing it each session is cheap.
+    # would then keep a stale binary). The crate is a small fixed fileset
+    # including embedded data, so hashing it each session is cheap.
     $needBuild = $false
     if (-not (Test-Path $bin) -or -not (Test-Path $stamp)) {
         $needBuild = $true

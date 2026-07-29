@@ -81,7 +81,10 @@ Codex plugin they are therefore reported as pending until that plugin is
 installed and enabled through Codex's native flow. The next sync creates owned
 sidecars under `$CODEX_HOME/agents/` named
 `claude-<marketplace>-<plugin>-<agent>.toml`. Common reasoning effort values
-are lowered and Claude model IDs are omitted to inherit the Codex default.
+are lowered. Explicit model selections map by durable capability tier:
+Claude Haiku → GPT-5.6 Luna (fast), Sonnet → Terra (balanced), and Opus → Sol
+(frontier). Unknown model families still inherit the Codex parent/default and
+produce a degradation warning instead of guessing.
 Claude `tools` allowlists and `disallowedTools` denylists use enforceable Codex
 equivalents where available: read-only sandboxing, disabled web search, disabled
 recursive subagents, and per-server MCP `enabled_tools`/`disabled_tools` when
@@ -101,13 +104,41 @@ Preserved Claude workflows that write through `CLAUDE_HOME` are redirected by
 their portability guidance to a writable target-owned temporary path rather
 than falling back to `~/.claude`.
 
+Model routing is data-driven and bidirectional. The researched defaults live in
+`porter/default-model-mappings.json`; the reverse table maps Luna → `haiku`,
+Terra → `sonnet`, and Sol → `opus`. To add a newer exact model ID or replace a
+family default without rebuilding the porter, create
+`agent-porter-models.json` in the target config directory (`$CODEX_HOME` for a
+Claude→Codex run, `$CLAUDE_CONFIG_DIR` for Codex→Claude), set
+`AGENT_PORTER_MODEL_MAP`, or pass `--model-map`:
+
+```json
+{
+  "schema_version": 1,
+  "extends_defaults": true,
+  "claude_to_codex": {
+    "claude-sonnet-6": { "target": "gpt-6-terra", "tier": "balanced" }
+  },
+  "codex_to_claude": {
+    "gpt-6-terra": { "target": "sonnet", "tier": "balanced" }
+  }
+}
+```
+
+Exact identifiers take precedence over family keys. Each decision records the
+source ID, target ID, capability tier, matched key, and whether it came from
+the researched default or a user override. Set `extends_defaults` to `false`
+for an allowlist-style replacement. Malformed, symlinked, oversized, or unsafe
+mapping files fail the plugin-component pass before bundle or sidecar writes.
+
 The sync is safe by construction:
 
 - **One-way & generated.** The mirror is a build artifact — never hand-edit it;
   edit the source skill and let the next session re-sync.
 - **Hash-gated.** A skill is rewritten only when its effective generated output
   changes. The render hash covers copied files, the body, translated policy,
-  and the budgeted description. Adding or removing a sibling skill therefore
+  model-routing decisions, and the budgeted description. Adding or removing a
+  sibling skill therefore
   re-renders only mirrors whose fair share changed, while an edit beyond an
   already-compacted description prefix remains a true no-op.
 - **Loop-safe.** Every mirror carries a `metadata.ported_by` marker; the porter

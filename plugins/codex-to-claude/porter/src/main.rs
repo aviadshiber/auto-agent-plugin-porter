@@ -79,6 +79,7 @@ fn cmd_sync(args: &[String]) -> agent_porter::Result<ExitCode> {
             None => Components::all(),
         },
         plugin_refresh: !has_flag(args, "no-plugin-refresh"),
+        model_mapping_file: model_mapping_file(args, std::env::var("AGENT_PORTER_MODEL_MAP").ok()),
         native_skill_roots: native_skill_roots(args),
     };
 
@@ -214,6 +215,8 @@ fn print_help() {
          \x20 --no-prune         keep mirrors whose source skill was deleted\n\
          \x20 --components LIST  comma-separated: skills,plugins,user-hooks,user-mcp\n\
          \x20 --no-plugin-refresh  catalogue generated plugins without refresh requests\n\
+         \x20 --model-map FILE  override model-tier mappings (default: target config/agent-porter-models.json)\n\
+         \x20 AGENT_PORTER_MODEL_MAP  environment equivalent of --model-map\n\
          \x20 --native-skill-root DIR  active target-native skill root (repeatable)\n\
          \x20 AGENT_PORTER_NATIVE_SKILL_ROOTS  platform-separated native skill roots\n\
          \x20 --quiet            suppress the summary line",
@@ -265,6 +268,12 @@ fn has_flag(args: &[String], name: &str) -> bool {
     args.iter().any(|a| a == &long)
 }
 
+fn model_mapping_file(args: &[String], environment: Option<String>) -> Option<PathBuf> {
+    get_opt(args, "model-map")
+        .or(environment)
+        .map(PathBuf::from)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -292,5 +301,21 @@ mod tests {
     fn require_opt_errors_when_absent() {
         assert!(require_opt(&args(&["--target", "claude"]), "source").is_err());
         assert!(require_opt(&args(&["--source", "codex"]), "source").is_ok());
+    }
+
+    #[test]
+    fn model_mapping_file_prefers_cli_then_environment_then_default_discovery() {
+        assert_eq!(
+            model_mapping_file(
+                &args(&["--model-map", "/cli/models.json"]),
+                Some("/env/models.json".into()),
+            ),
+            Some(PathBuf::from("/cli/models.json"))
+        );
+        assert_eq!(
+            model_mapping_file(&args(&[]), Some("/env/models.json".into())),
+            Some(PathBuf::from("/env/models.json"))
+        );
+        assert_eq!(model_mapping_file(&args(&[]), None), None);
     }
 }

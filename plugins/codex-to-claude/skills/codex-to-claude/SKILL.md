@@ -41,6 +41,12 @@ file is parsed once per skill for policy and provenance. Claude-agent MCP
 discovery is not run on this reverse path; plugin MCP translation remains in
 the existing component compiler.
 Unsupported target extensions are reported instead of silently discarded.
+The shared model mapper also validates the reverse capability defaults
+(GPT-5.6 Luna → Haiku, Terra → Sonnet, Sol → Opus) and user overrides from
+`$CLAUDE_CONFIG_DIR/agent-porter-models.json`,
+`AGENT_PORTER_MODEL_MAP`, or `--model-map`. Codex plugins currently have no
+documented agent component to emit, so the reverse table is preserved and
+tested without inventing an unsupported plugin-agent source.
 
 The sync is:
 

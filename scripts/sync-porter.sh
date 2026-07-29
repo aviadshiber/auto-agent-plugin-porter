@@ -10,7 +10,8 @@
 # `porter/` and generate the per-plugin copies here — the same "one source of
 # truth → generated artifacts" model the manifest generator uses.
 #
-#   porter/{Cargo.toml,Cargo.lock,src/}  →  plugins/<p>/porter/
+#   porter/{Cargo.toml,Cargo.lock,default-model-mappings.json,src/}
+#                                           →  plugins/<p>/porter/
 #   porter/wrappers/*.{sh,ps1}           →  plugins/<p>/scripts/
 #
 # Modes:
@@ -37,7 +38,8 @@ red()   { printf '\033[31m%s\033[0m\n' "$*"; }
 render_into() {
     local out="$1"
     mkdir -p "$out/porter/src" "$out/scripts"
-    cp "$CANON/Cargo.toml" "$CANON/Cargo.lock" "$out/porter/"
+    cp "$CANON/Cargo.toml" "$CANON/Cargo.lock" \
+       "$CANON/default-model-mappings.json" "$out/porter/"
     cp -R "$CANON/src/." "$out/porter/src/"
     cp "$WRAPPERS"/*.sh "$WRAPPERS"/*.ps1 "$out/scripts/"
     chmod +x "$out/scripts/"*.sh
@@ -56,7 +58,7 @@ for plugin in "${PORTER_PLUGINS[@]}"; do
         trap 'rm -rf "$tmp"' EXIT
         render_into "$tmp"
         # Compare the two generated component trees against what is on disk.
-        for sub in porter/Cargo.toml porter/Cargo.lock porter/src scripts; do
+        for sub in porter/Cargo.toml porter/Cargo.lock porter/default-model-mappings.json porter/src scripts; do
             if ! diff -r "$tmp/$sub" "$pdir/$sub" >/dev/null 2>&1; then
                 red "sync-porter: DRIFT in plugins/$plugin/$sub — run: ./scripts/sync-porter.sh"
                 drift=1

@@ -33,6 +33,9 @@ pub struct SyncOptions {
     pub prune: bool,
     pub components: Components,
     pub plugin_refresh: bool,
+    /// Optional strict override for the bidirectional model mapping file.
+    /// When absent, the target-local default path is discovered if present.
+    pub model_mapping_file: Option<PathBuf>,
     /// Additional active target skill roots. These are intentionally supplied
     /// by the caller/environment rather than inferred from a home directory.
     pub native_skill_roots: Vec<PathBuf>,

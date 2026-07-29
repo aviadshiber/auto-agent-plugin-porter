@@ -1,0 +1,44 @@
+{
+  "schema_version": 1,
+  "extends_defaults": true,
+  "researched_at": "2026-07-29",
+  "evidence": [
+    "https://openai.com/index/gpt-5-6/",
+    "https://code.claude.com/docs/en/sub-agents",
+    "https://www.anthropic.com/claude/api",
+    "https://www.anthropic.com/news/claude-sonnet-5",
+    "https://www.anthropic.com/news/claude-haiku-4-5"
+  ],
+  "claude_to_codex": {
+    "haiku": {
+      "target": "gpt-5.6-luna",
+      "tier": "fast"
+    },
+    "sonnet": {
+      "target": "gpt-5.6-terra",
+      "tier": "balanced"
+    },
+    "opus": {
+      "target": "gpt-5.6-sol",
+      "tier": "frontier"
+    }
+  },
+  "codex_to_claude": {
+    "gpt-5.6": {
+      "target": "opus",
+      "tier": "frontier"
+    },
+    "luna": {
+      "target": "haiku",
+      "tier": "fast"
+    },
+    "terra": {
+      "target": "sonnet",
+      "tier": "balanced"
+    },
+    "sol": {
+      "target": "opus",
+      "tier": "frontier"
+    }
+  }
+}

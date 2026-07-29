@@ -73,8 +73,12 @@ request, while command tool restrictions remain advisory. Secret-like metadata,
 Claude plugin agents are initially **pending**. Install and enable the generated
 Codex plugin using the command printed by the porter; only then does a later
 sync create owned TOML sidecars under `$CODEX_HOME/agents/`. The sidecars use
-stable `claude-<marketplace>-<plugin>-<agent>` names, inherit Codex's model,
-translate common reasoning effort, and apply available Codex tool-policy
+stable `claude-<marketplace>-<plugin>-<agent>` names, translate common reasoning
+effort, and map explicit Claude model families by capability: Haiku to GPT-5.6
+Luna, Sonnet to Terra, and Opus to Sol. Unknown families inherit Codex's parent
+model with an explicit degradation warning. Defaults and bidirectional user
+overrides are documented in the mechanism reference. Sidecars also apply
+available Codex tool-policy
 equivalents from Claude `tools` and `disallowedTools`: read-only sandboxing,
 web-search and recursive-subagent disabling, plus MCP
 `enabled_tools`/`disabled_tools` when the source plugin bundles a safe

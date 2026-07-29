@@ -61,6 +61,21 @@ provenance obvious.
 | `agents/openai.yaml` UI/tool dependencies | target-specific | retained in `.agent-porter.json` provenance; not misrepresented as a Claude allowlist |
 | body + `references/` etc. | copied verbatim | copied verbatim |
 
+## Model mapping contract
+
+The shared resolver is intentionally bidirectional. Its researched reverse
+defaults are GPT-5.6 Luna → Claude `haiku` (fast), Terra → `sonnet` (balanced),
+and Sol → `opus` (frontier). User mappings use the same schema shown in the
+Claude→Codex mechanism guide and may be loaded from
+`$CLAUDE_CONFIG_DIR/agent-porter-models.json`, `AGENT_PORTER_MODEL_MAP`, or
+`--model-map`.
+
+Codex's documented plugin schema does not currently expose an agent component,
+so this release does not fabricate a reverse plugin-agent file merely to apply
+the model field. The reverse resolver, validation, precedence, and provenance
+contract are tested now and can be consumed by a future documented Codex agent
+emitter without changing the IR or configuration format.
+
 ## Troubleshooting
 
 - **"Rust toolchain not found"** — install from <https://rustup.rs>, then start a

@@ -8,6 +8,7 @@
 
 use crate::agent::Agent;
 use crate::hashing::hash_tree;
+use crate::model_mapping::ModelMappings;
 use crate::plugin_components::{self, CompatibilityClass, PluginComponentIr, RenderedAgent};
 use crate::sync::SyncOptions;
 use serde::Serialize;
@@ -305,6 +306,7 @@ fn unquote_toml(value: &str) -> String {
 }
 
 fn sync_plugins(opts: &SyncOptions, report: &mut ComponentReport) -> crate::Result<()> {
+    let model_mappings = ModelMappings::load(&opts.target_dir, opts.model_mapping_file.as_deref())?;
     if opts.source == Agent::Claude && opts.target == Agent::Codex {
         ensure_agents_root(&opts.target_dir, !opts.dry_run)?;
     }
@@ -395,7 +397,7 @@ fn sync_plugins(opts: &SyncOptions, report: &mut ComponentReport) -> crate::Resu
                 continue;
             }
         };
-        let ir = match plugin_components::discover(&path, opts.source, &manifest) {
+        let ir = match plugin_components::discover(&path, opts.source, &manifest, &model_mappings) {
             Ok(ir) => ir,
             Err(error) => {
                 report.failed.push(format!("{name}: {error}"));

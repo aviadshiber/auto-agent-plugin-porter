@@ -164,8 +164,11 @@ codex plugin marketplace add "<generated-marketplace>" &&
 ```
 
 The Markdown body becomes `developer_instructions`. The source description and
-common `low`/`medium`/`high` reasoning effort are mapped. Claude model IDs are
-omitted so the Codex parent/default model is inherited. Claude `tools`
+common `low`/`medium`/`high` reasoning effort are mapped. Explicit Claude model
+families map through researched capability tiers: Haiku → GPT-5.6 Luna (fast),
+Sonnet → GPT-5.6 Terra (balanced), and Opus → GPT-5.6 Sol (frontier). `inherit`
+remains inheritance. Unknown model families omit the Codex `model` field and
+warn rather than making a speculative substitution. Claude `tools`
 allowlists and `disallowedTools` denylists map to Codex controls where the
 target can preserve their enforcement strength:
 
@@ -196,6 +199,42 @@ allowlist for remaining built-in tool names. Every unrepresentable distinction
 is retained in provenance and appended to the developer instructions as a
 binding compatibility advisory. A parent turn's live permission overrides can
 supersede custom-agent sandbox defaults.
+
+#### Model mapping configuration
+
+The defaults are versioned data in `porter/default-model-mappings.json`, with
+the research date and primary evidence URLs alongside both direction tables.
+They pair provider tiers, not raw benchmark scores: Anthropic documents Haiku
+as fast, Sonnet as the capability/speed balance, and Opus as highest-capability;
+OpenAI documents Luna as efficient/high-volume, Terra as balanced, and Sol as
+frontier.
+
+Users may add exact IDs or replace family mappings in
+`$CODEX_HOME/agent-porter-models.json`. `--model-map FILE` takes precedence,
+followed by `AGENT_PORTER_MODEL_MAP`; both are strict paths. The schema is:
+
+```json
+{
+  "schema_version": 1,
+  "extends_defaults": true,
+  "claude_to_codex": {
+    "claude-sonnet-6": { "target": "gpt-6-terra", "tier": "balanced" },
+    "haiku": "gpt-6-luna"
+  },
+  "codex_to_claude": {
+    "gpt-6-terra": { "target": "sonnet", "tier": "balanced" }
+  }
+}
+```
+
+Exact, case-insensitive IDs win over family segments. `extends_defaults: false`
+disables fallback to bundled mappings. Identifiers are restricted to safe model
+ID characters and 128 bytes; the file must be regular, non-symlinked, valid
+JSON, schema version 1, and at most 1 MiB. Invalid configuration stops the
+plugin-component pass before the agent directory or generated marketplace is
+created. The mapping decision—including tier, matched key, source and target
+IDs, and default-versus-user origin—is included in component and sidecar
+provenance and therefore participates in render hashes.
 
 Writes are atomic and hash-gated. Ownership requires both the TOML marker and a
 matching registry record; marker-only files, symlinked agent roots, and

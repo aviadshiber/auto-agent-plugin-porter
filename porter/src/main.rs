@@ -79,6 +79,9 @@ fn cmd_sync(args: &[String]) -> agent_porter::Result<ExitCode> {
             None => Components::all(),
         },
         plugin_refresh: !has_flag(args, "no-plugin-refresh"),
+        model_mapping_file: get_opt(args, "model-map")
+            .or_else(|| std::env::var("AGENT_PORTER_MODEL_MAP").ok())
+            .map(PathBuf::from),
         native_skill_roots: native_skill_roots(args),
     };
 
@@ -214,6 +217,8 @@ fn print_help() {
          \x20 --no-prune         keep mirrors whose source skill was deleted\n\
          \x20 --components LIST  comma-separated: skills,plugins,user-hooks,user-mcp\n\
          \x20 --no-plugin-refresh  catalogue generated plugins without refresh requests\n\
+         \x20 --model-map FILE  override model-tier mappings (default: target config/agent-porter-models.json)\n\
+         \x20 AGENT_PORTER_MODEL_MAP  environment equivalent of --model-map\n\
          \x20 --native-skill-root DIR  active target-native skill root (repeatable)\n\
          \x20 AGENT_PORTER_NATIVE_SKILL_ROOTS  platform-separated native skill roots\n\
          \x20 --quiet            suppress the summary line",

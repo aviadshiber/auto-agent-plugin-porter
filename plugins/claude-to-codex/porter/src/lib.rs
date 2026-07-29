@@ -22,6 +22,7 @@ pub mod components;
 pub mod frontmatter;
 pub mod hashing;
 pub mod hooks;
+pub mod model_mapping;
 pub mod plugin_components;
 pub mod sync;
 

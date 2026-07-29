@@ -167,3 +167,17 @@ def test_fix10_secrets_scan_covers_whole_repo(tmp_path: Path):
     out = (bad.stdout + bad.stderr).lower()
     assert bad.returncode != 0, "secret in a root file (outside plugins/) was not caught (FIX-10 regression):\n" + bad.stdout + bad.stderr
     assert "secret" in out, "failure not attributable to the secrets scan:\n" + bad.stdout + bad.stderr
+
+
+def test_porter_build_fingerprint_covers_embedded_model_mappings():
+    shell = (_REPO / "porter/wrappers/porter-build.sh").read_text()
+    shell_hash = re.search(r"_porter_src_hash\(\) \{(.*?)\n  \}", shell, re.S)
+    assert shell_hash and "default-model-mappings.json" in shell_hash.group(1)
+
+    powershell = (_REPO / "porter/wrappers/porter-build.ps1").read_text()
+    powershell_hash = re.search(
+        r"function Script:Get-SrcHash \{(.*?)\n    \}",
+        powershell,
+        re.S,
+    )
+    assert powershell_hash and "default-model-mappings.json" in powershell_hash.group(1)

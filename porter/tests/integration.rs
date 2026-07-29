@@ -1788,6 +1788,36 @@ fn user_model_mapping_override_updates_sidecar_and_unknown_models_inherit() {
     let registry = read(dst.path().join("agents/.agent-porter-sidecars.json"));
     assert!(registry.contains("\"origin\": \"user\""));
 
+    let bundle_provenance_path = bundle.join(".agent-porter.json");
+    let bundle_provenance_before = read(bundle_provenance_path.clone());
+    fs::write(
+        dst.path().join("agent-porter-models.json"),
+        r#"{
+          "schema_version": 1,
+          "claude_to_codex": {
+            "claude-sonnet-6": {"target":"gpt-6-terra","tier":"frontier"}
+          }
+        }"#,
+    )
+    .unwrap();
+    let metadata_updated = sync(&options).unwrap();
+    let bundle_provenance_after = read(bundle_provenance_path.clone());
+    assert_ne!(bundle_provenance_after, bundle_provenance_before);
+    assert!(bundle_provenance_after.contains("\"capability_tier\": \"frontier\""));
+    assert!(metadata_updated.components[0]
+        .refreshed
+        .iter()
+        .any(|message| message.contains("claude-store-demo")));
+    assert!(read(dst.path().join("agents/.agent-porter-sidecars.json"))
+        .contains("\"capability_tier\": \"frontier\""));
+
+    let unchanged = sync(&options).unwrap();
+    assert_eq!(read(bundle_provenance_path), bundle_provenance_after);
+    assert!(unchanged.components[0]
+        .unchanged
+        .iter()
+        .any(|message| message.contains("claude-store-demo")));
+
     fs::write(
         dst.path().join("agent-porter-models.json"),
         r#"{
@@ -1839,6 +1869,73 @@ fn malformed_explicit_model_mapping_fails_before_plugin_or_sidecar_writes() {
         .any(|message| message.contains("malformed model mapping file")));
     assert!(!dst.path().join("agents").exists());
     assert!(!dst.path().join("porter-marketplaces").exists());
+}
+
+#[test]
+fn malformed_explicit_model_mapping_preserves_prior_plugin_outputs() {
+    let src = tempfile::tempdir().unwrap();
+    let dst = tempfile::tempdir().unwrap();
+    let plugin = src.path().join("demo");
+    fs::create_dir_all(plugin.join(".claude-plugin")).unwrap();
+    fs::create_dir_all(plugin.join("agents")).unwrap();
+    fs::write(
+        plugin.join(".claude-plugin/plugin.json"),
+        r#"{"name":"demo","version":"1.0.0","agents":"./agents"}"#,
+    )
+    .unwrap();
+    fs::write(
+        plugin.join("agents/reviewer.md"),
+        "---\nname: reviewer\ndescription: Review changes\nmodel: sonnet\n---\nReview.\n",
+    )
+    .unwrap();
+    install_claude_plugin(src.path(), "demo@store", &plugin);
+
+    let mapping = src.path().join("models.json");
+    fs::write(&mapping, r#"{"schema_version":1}"#).unwrap();
+    let mut options = plugin_components_only(Agent::Claude, Agent::Codex, src.path(), dst.path());
+    options.model_mapping_file = Some(mapping.clone());
+
+    sync(&options).unwrap();
+    let marketplace = dst
+        .path()
+        .join("porter-marketplaces/agent-porter-from-claude");
+    let bundle = marketplace.join("plugins/claude-store-demo");
+    fs::write(
+        dst.path().join("config.toml"),
+        format!(
+            "[plugins.generated]\npath = \"{}\"\nenabled = true\n",
+            bundle.display()
+        ),
+    )
+    .unwrap();
+    sync(&options).unwrap();
+
+    let bundle_provenance_path = bundle.join(".agent-porter.json");
+    let catalog_path = marketplace.join(".agents/plugins/marketplace.json");
+    let sidecar_path = dst.path().join("agents/claude-store-demo-reviewer.toml");
+    let registry_path = dst.path().join("agents/.agent-porter-sidecars.json");
+    let before = [
+        read(bundle_provenance_path.clone()),
+        read(catalog_path.clone()),
+        read(sidecar_path.clone()),
+        read(registry_path.clone()),
+    ];
+
+    fs::write(&mapping, "{ malformed").unwrap();
+    let report = sync(&options).unwrap();
+    assert!(report.components[0]
+        .errors
+        .iter()
+        .any(|message| message.contains("malformed model mapping file")));
+    assert_eq!(
+        [
+            read(bundle_provenance_path),
+            read(catalog_path),
+            read(sidecar_path),
+            read(registry_path),
+        ],
+        before
+    );
 }
 
 #[test]

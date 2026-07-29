@@ -32,7 +32,8 @@ porter_ensure_built() {
   }
   _porter_src_hash() {
     {
-      cat "$crate_dir/Cargo.toml" "$crate_dir/Cargo.lock" 2>/dev/null || true
+      cat "$crate_dir/Cargo.toml" "$crate_dir/Cargo.lock" \
+          "$crate_dir/default-model-mappings.json" 2>/dev/null || true
       find "$crate_dir/src" -type f -print0 2>/dev/null | sort -z | xargs -0 cat 2>/dev/null || true
     } | _porter_hasher | cut -d' ' -f1
   }
@@ -42,9 +43,9 @@ porter_ensure_built() {
   # or extracting an upgraded plugin can all leave crate files with older/equal
   # timestamps, so an mtime gate would silently keep running a stale binary and
   # never activate correctness/security fixes. The crate is a small fixed
-  # fileset (Cargo.toml/lock + a handful of .rs), so hashing it every session is
-  # a few small reads — cheap. (The unbounded per-skill content hashing lives in
-  # the Rust binary; this only fingerprints the crate.)
+  # fileset (Cargo.toml/lock + embedded data + a handful of .rs), so hashing it
+  # every session is a few small reads — cheap. (The unbounded per-skill content
+  # hashing lives in the Rust binary; this only fingerprints the crate.)
   local need_build=0
   if [ ! -x "$PORTER_BIN" ] || [ ! -f "$stamp" ]; then
     need_build=1

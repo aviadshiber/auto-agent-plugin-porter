@@ -336,10 +336,12 @@ mod tests {
             r#"{
               "schema_version": 1,
               "claude_to_codex": {
+                "sonnet": {"target":"gpt-6-terra-family","tier":"balanced"},
                 "claude-sonnet-6": {"target":"gpt-6-terra","tier":"balanced"}
               },
               "codex_to_claude": {
-                "gpt-6-terra": {"target":"sonnet","tier":"balanced"}
+                "terra": {"target":"sonnet","tier":"balanced"},
+                "gpt-6-terra": {"target":"opus","tier":"frontier"}
               }
             }"#,
         )
@@ -355,8 +357,9 @@ mod tests {
         let ModelResolution::Mapped(reverse) = mappings.resolve(Agent::Codex, "gpt-6-terra") else {
             panic!("reverse override should map");
         };
-        assert_eq!(reverse.target_model, "sonnet");
+        assert_eq!(reverse.target_model, "opus");
         assert_eq!(reverse.origin, MappingOrigin::User);
+        assert_eq!(reverse.matched_key, "gpt-6-terra");
     }
 
     #[test]
@@ -367,7 +370,8 @@ mod tests {
             r#"{
               "schema_version": 1,
               "extends_defaults": false,
-              "claude_to_codex": {"haiku":"custom-fast"}
+              "claude_to_codex": {"haiku":"custom-fast"},
+              "codex_to_claude": {"luna":"haiku"}
             }"#,
         )
         .unwrap();
@@ -380,6 +384,15 @@ mod tests {
             mappings.resolve(Agent::Claude, "inherit"),
             ModelResolution::Inherit
         ));
+        assert!(matches!(
+            mappings.resolve(Agent::Codex, "gpt-5.6-sol"),
+            ModelResolution::Unmapped
+        ));
+        let ModelResolution::Mapped(reverse) = mappings.resolve(Agent::Codex, "gpt-6-luna") else {
+            panic!("replacement reverse mapping should resolve");
+        };
+        assert_eq!(reverse.target_model, "haiku");
+        assert_eq!(reverse.origin, MappingOrigin::User);
     }
 
     #[cfg(unix)]
@@ -398,25 +411,95 @@ mod tests {
     fn malformed_and_unsafe_overrides_fail_closed() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("mapping.json");
-        fs::write(&path, "{").unwrap();
-        assert!(ModelMappings::load(dir.path(), Some(&path)).is_err());
+        for (contents, expected) in [
+            ("{", "malformed model mapping file"),
+            (
+                r#"{"schema_version":2}"#,
+                "unsupported model mapping schema_version",
+            ),
+            (
+                r#"{"schema_version":1,"unexpected":true}"#,
+                "malformed model mapping file",
+            ),
+            (
+                r#"{"schema_version":1,"claude_to_codex":{"haiku":"bad\nmodel"}}"#,
+                "not a safe model identifier",
+            ),
+            (
+                r#"{"schema_version":1,"claude_to_codex":{"haiku":{"target":"gpt-5.6-luna","typo":true}}}"#,
+                "malformed model mapping file",
+            ),
+            (
+                r#"{"schema_version":1,"claude_to_codex":{"haiku":"a","HAIKU":"b"}}"#,
+                "duplicate case-insensitive key",
+            ),
+            (
+                r#"{"schema_version":1,"claude_to_codex":{"haiku":{"target":"gpt-5.6-luna","tier":"premium"}}}"#,
+                "unsupported tier",
+            ),
+        ] {
+            fs::write(&path, contents).unwrap();
+            let error = ModelMappings::load(dir.path(), Some(&path)).unwrap_err();
+            assert!(
+                error.to_string().contains(expected),
+                "expected {expected:?} in {error}"
+            );
+        }
+
+        let missing = dir.path().join("missing.json");
+        assert!(ModelMappings::load(dir.path(), Some(&missing))
+            .unwrap_err()
+            .to_string()
+            .contains("model mapping file"));
+
+        let directory = dir.path().join("mapping-dir");
+        fs::create_dir(&directory).unwrap();
+        assert!(ModelMappings::load(dir.path(), Some(&directory))
+            .unwrap_err()
+            .to_string()
+            .contains("is not a file"));
+
+        fs::write(&path, vec![b' '; MAX_CONFIG_BYTES as usize + 1]).unwrap();
+        assert!(ModelMappings::load(dir.path(), Some(&path))
+            .unwrap_err()
+            .to_string()
+            .contains("exceeds"));
+    }
+
+    #[test]
+    fn model_identifier_length_boundary_is_enforced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mapping.json");
+        let maximum = "a".repeat(128);
         fs::write(
             &path,
-            r#"{"schema_version":1,"claude_to_codex":{"haiku":"bad\nmodel"}}"#,
+            format!(r#"{{"schema_version":1,"claude_to_codex":{{"haiku":"{maximum}"}}}}"#),
         )
         .unwrap();
-        assert!(ModelMappings::load(dir.path(), Some(&path)).is_err());
+        assert!(ModelMappings::load(dir.path(), Some(&path)).is_ok());
+
+        let oversized = "a".repeat(129);
         fs::write(
             &path,
-            r#"{"schema_version":1,"claude_to_codex":{"haiku":{"target":"gpt-5.6-luna","typo":true}}}"#,
+            format!(r#"{{"schema_version":1,"claude_to_codex":{{"haiku":"{oversized}"}}}}"#),
         )
         .unwrap();
-        assert!(ModelMappings::load(dir.path(), Some(&path)).is_err());
-        fs::write(
-            &path,
-            r#"{"schema_version":1,"claude_to_codex":{"haiku":"a","HAIKU":"b"}}"#,
+        assert!(ModelMappings::load(dir.path(), Some(&path))
+            .unwrap_err()
+            .to_string()
+            .contains("not a safe model identifier"));
+    }
+
+    #[test]
+    fn embedded_defaults_require_research_metadata() {
+        let defaults = parse_mapping_file(
+            r#"{"schema_version":1,"claude_to_codex":{"haiku":"gpt-5.6-luna"}}"#,
+            "test defaults",
         )
         .unwrap();
-        assert!(ModelMappings::load(dir.path(), Some(&path)).is_err());
+        assert!(validate_defaults(&defaults)
+            .unwrap_err()
+            .to_string()
+            .contains("research date and evidence"));
     }
 }
